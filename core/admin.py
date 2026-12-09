@@ -4,7 +4,8 @@ from django.contrib.auth.admin import UserAdmin
 from .models import (
     Usuario, Residencial, Apartamento, AreaSocial, 
     Reserva, BloqueoFecha, Gasto, Factura, LecturaGas, Aviso, Incidencia, ReportePago, IngresoExtraordinario,
-    CategoriaMarketplace, ProductoMarketplace, Categoria
+    CategoriaMarketplace, ProductoMarketplace, Categoria, AumentoCuotaProgramado, DetalleAumentoCuota,
+    PlanSuscripcion, ServicioAdicional, SuscripcionResidencial, FacturaSaaS, Amonestacion, GestionMora
 )
 
 # --- CONFIGURACIÓN DE USUARIO ---
@@ -122,3 +123,49 @@ class CategoriaAdmin(admin.ModelAdmin):
     list_display = ('nombre', 'codigo', 'tipo', 'activo', 'residencial')
     list_filter = ('tipo', 'activo', 'residencial')
     search_fields = ('nombre', 'codigo')
+
+
+class DetalleAumentoCuotaInline(admin.TabularInline):
+    model = DetalleAumentoCuota
+    extra = 0
+
+
+@admin.register(AumentoCuotaProgramado)
+class AumentoCuotaProgramadoAdmin(admin.ModelAdmin):
+    inlines = [DetalleAumentoCuotaInline]
+    list_display = ('residencial', 'mes_vigencia', 'alcance', 'tipo_aumento', 'valor', 'estado', 'programado_por', 'fecha_programacion')
+    list_filter = ('estado', 'residencial', 'tipo_aumento', 'mes_vigencia')
+
+
+@admin.register(PlanSuscripcion)
+class PlanSuscripcionAdmin(admin.ModelAdmin):
+    list_display = ('nombre', 'precio_por_apartamento', 'precio_usuario_extra', 'precio_modulo_seguridad', 'dias_prueba_default', 'activo')
+
+
+@admin.register(ServicioAdicional)
+class ServicioAdicionalAdmin(admin.ModelAdmin):
+    list_display = ('nombre', 'precio_mensual', 'activo')
+
+
+@admin.register(SuscripcionResidencial)
+class SuscripcionResidencialAdmin(admin.ModelAdmin):
+    list_display = ('residencial', 'plan', 'estado', 'fecha_inicio', 'fecha_vencimiento_licencia')
+    list_filter = ('estado', 'plan')
+
+
+@admin.register(FacturaSaaS)
+class FacturaSaaSAdmin(admin.ModelAdmin):
+    list_display = ('residencial', 'concepto', 'periodo', 'monto', 'estado', 'fecha_emision', 'fecha_vencimiento', 'fecha_pago')
+    list_filter = ('estado', 'residencial')
+
+
+@admin.register(Amonestacion)
+class AmonestacionAdmin(admin.ModelAdmin):
+    list_display = ('apartamento', 'residencial', 'tipo', 'fecha', 'monto', 'estado', 'creado_por')
+    list_filter = ('estado', 'tipo', 'residencial')
+
+
+@admin.register(GestionMora)
+class GestionMoraAdmin(admin.ModelAdmin):
+    list_display = ('apartamento', 'residencial', 'mes', 'tipo', 'monto_mora_original', 'monto_mora_nuevo', 'estado', 'realizado_por', 'rol_ejecutor')
+    list_filter = ('estado', 'tipo', 'residencial', 'mes')

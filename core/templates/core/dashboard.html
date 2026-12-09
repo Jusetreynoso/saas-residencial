@@ -152,9 +152,13 @@
                             <a href="{% url 'registrar_ingreso_extraordinario' %}" class="btn btn-sm btn-success fw-bold">
                                 <i class="bi bi-plus-circle"></i> Registrar Otro Ingreso (Ventas/Multas)
                             </a>
+                            <a href="{% url 'recordatorios_pago' %}" class="btn btn-sm btn-outline-success fw-bold">
+                                📲 Recordatorios de Pago (WhatsApp)
+                            </a>
                             <a href="{% url 'reporte_financiero' %}" class="btn btn-sm btn-light border">📊 Ver Reporte Mensual</a>
                             <a href="{% url 'menu_reportes' %}" class="btn btn-sm btn-dark w-100 mt-2 fw-bold">🗂️ Centro de Reportes y Cuadre</a>
                             <a href="{% url 'configurar_categorias' %}" class="btn btn-sm btn-outline-secondary w-100 mt-2 fw-bold">⚙️ Configurar Categorías</a>
+                            <a href="{% url 'mis_facturas_saas' %}" class="btn btn-sm btn-outline-primary w-100 mt-2 fw-bold">🧾 Mi Suscripción y Facturas SaaS</a>
                         </div>
                     </div>
                 </div>
@@ -200,11 +204,21 @@
                                             🏢 Generar Cuotas Mensuales
                                         </a>
                                     </li>
+                                    <li>
+                                        <a class="dropdown-item text-success fw-bold" href="{% url 'programar_aumento_cuota' %}">
+                                            📈 Programar Aumento de Cuota
+                                        </a>
+                                    </li>
                                     <li><hr class="dropdown-divider"></li>
                                     <li>
                                         <a class="dropdown-item text-danger" href="{% url 'aplicar_moras' %}"
                                            onclick="return confirm('¿Aplicar recargos por mora a vencidos?')">
                                             ⏳ Aplicar Moras / Recargos
+                                        </a>
+                                    </li>
+                                    <li>
+                                        <a class="dropdown-item text-warning text-dark fw-bold" href="{% url 'gestionar_moras' %}">
+                                            ⚖️ Condonar / Ajustar Moras
                                         </a>
                                     </li>
                                 </ul>
@@ -226,6 +240,9 @@
                             <button class="btn btn-outline-danger" data-bs-toggle="modal" data-bs-target="#modalBloqueo">
                                 ⛔ Bloquear Fecha (Área Social)
                             </button>
+                            <a href="{% url 'gestionar_amonestaciones' %}" class="btn btn-warning fw-bold text-dark">
+                                ⚠️ Amonestaciones
+                            </a>
                         </div>
                     </div>
                 </div>
@@ -416,7 +433,7 @@
                                         <small class="text-muted d-block">{{ factura.fecha_emision|date:"d M Y" }}</small>
                                         <strong>{{ factura.concepto }}</strong>
                                         <div class="small badge bg-light text-dark border">
-                                            {% if factura.tipo == 'GAS' %}🔥 Gas{% elif factura.tipo == 'OTRO' %}📝 Abono{% else %}🏢 Cuota{% endif %}
+                                            {% if factura.tipo == 'GAS' %}🔥 Gas{% elif factura.tipo == 'AMONESTACION' %}⚠️ Amonestación{% elif factura.tipo == 'OTRO' %}📝 Abono{% else %}🏢 Cuota{% endif %}
                                         </div>
                                     </div>
                                     <div class="text-end">
@@ -490,7 +507,14 @@
                             <li class="list-group-item text-muted text-center">No tienes reservas activas.</li>
                         {% endfor %}
                         </ul>
-                        <a href="{% url 'crear_reserva' %}" class="btn btn-primary w-100">Nueva Reserva</a>
+                        {% if suspension_activa %}
+                            <div class="alert alert-danger fw-bold text-center mb-2">
+                                ⛔ Suspendido hasta {{ suspension_activa.fecha_fin_suspension|date:"d/m/Y" }}
+                            </div>
+                            <button class="btn btn-secondary w-100" disabled>Nueva Reserva (Suspendido)</button>
+                        {% else %}
+                            <a href="{% url 'crear_reserva' %}" class="btn btn-primary w-100">Nueva Reserva</a>
+                        {% endif %}
                     </div>
                 </div>
             </div>

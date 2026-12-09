@@ -209,6 +209,7 @@ class Factura(models.Model):
         ('CUOTA', 'Cuota de Mantenimiento'),
         ('GAS', 'Consumo de Gas'),
         ('EXTRA', 'Cuota Extraordinaria'),
+        ('AMONESTACION', 'Amonestación'),
     )
     ESTADOS_PAGO = (
         ('PENDIENTE', 'Pendiente'),
@@ -220,7 +221,7 @@ class Factura(models.Model):
     residencial = models.ForeignKey(Residencial, on_delete=models.CASCADE)
     usuario = models.ForeignKey(Usuario, on_delete=models.CASCADE, related_name='facturas')
     
-    tipo = models.CharField(max_length=10, choices=TIPOS, default='CUOTA')
+    tipo = models.CharField(max_length=20, choices=TIPOS, default='CUOTA')
     concepto = models.CharField(max_length=255)
     monto = models.DecimalField(max_digits=10, decimal_places=2)
     
@@ -233,6 +234,7 @@ class Factura(models.Model):
     # --- CAMPOS AGREGADOS PARA PAGOS PARCIALES ---
     monto_pagado = models.DecimalField(max_digits=10, decimal_places=2, default=0.00)
     saldo_pendiente = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    mora_acumulada = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal('0.00'))
     fecha_ultima_mora = models.DateField(null=True, blank=True, help_text="Fecha de la última aplicación de mora")
     # ---------------------------------------------
 
@@ -319,6 +321,7 @@ class ReportePago(models.Model):
     OPCIONES_TIPO = [
         ('MANTENIMIENTO', 'Cuota / Mantenimiento'),
         ('GAS', 'Consumo de Gas'),
+        ('AMONESTACION', 'Amonestación / Multa'),
         ('OTRO', 'Otro')
     ]
 
@@ -560,11 +563,21 @@ class FacturaSaaS(models.Model):
     residencial = models.ForeignKey(Residencial, on_delete=models.CASCADE, related_name='facturas_saas')
     suscripcion = models.ForeignKey(SuscripcionResidencial, on_delete=models.SET_NULL, null=True)
     concepto = models.CharField(max_length=200, help_text="Ej: Mensualidad SaaS - Mayo 2026")
+    periodo = models.DateField(null=True, blank=True, help_text="Primer día del mes facturado")
     monto = models.DecimalField(max_digits=10, decimal_places=2)
     fecha_emision = models.DateField(auto_now_add=True)
     fecha_vencimiento = models.DateField()
     estado = models.CharField(max_length=20, choices=ESTADOS, default='PENDIENTE')
     fecha_pago = models.DateField(null=True, blank=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=['residencial', 'periodo'],
+                condition=models.Q(periodo__isnull=False) & ~models.Q(estado='CANCELADA'),
+                name='unique_factura_saas_activa_por_periodo'
+            )
+        ]
 
     def __str__(self):
         return f"{self.residencial.nombre} - {self.concepto} - ${self.monto}"
@@ -673,3 +686,154 @@ def inicializar_categorias_residencial(sender, instance, created, **kwargs):
                 tipo='INGRESO',
                 defaults={'nombre': nombre, 'activo': True}
             )
+
+
+class AumentoCuotaProgramado(models.Model):
+    ALCANCES = (
+        ('TODOS', 'Todo el residencial'),
+        ('SELECCION', 'Apartamentos seleccionados'),
+    )
+    TIPOS_AUMENTO = (
+        ('MONTO_NUEVO', 'Monto nuevo fijo ($)'),
+        ('AUMENTO_FIJO', 'Aumento fijo (+$)'),
+        ('PORCENTAJE', 'Porcentaje (+%)'),
+    )
+    ESTADOS = (
+        ('PROGRAMADO', 'Programado'),
+        ('APLICADO', 'Aplicado'),
+        ('CANCELADO', 'Cancelado'),
+    )
+
+    residencial = models.ForeignKey(Residencial, on_delete=models.CASCADE, related_name='aumentos_cuota')
+    alcance = models.CharField(max_length=15, choices=ALCANCES, default='TODOS')
+    tipo_aumento = models.CharField(max_length=15, choices=TIPOS_AUMENTO, default='PORCENTAJE')
+    valor = models.DecimalField(max_digits=10, decimal_places=2)
+    mes_vigencia = models.DateField(help_text="Primer día del mes a partir del cual aplica el aumento")
+    motivo = models.CharField(max_length=200, blank=True, null=True)
+    estado = models.CharField(max_length=15, choices=ESTADOS, default='PROGRAMADO')
+
+    programado_por = models.ForeignKey(
+        Usuario, on_delete=models.SET_NULL, null=True, blank=True, related_name='aumentos_programados'
+    )
+    fecha_programacion = models.DateTimeField(auto_now_add=True)
+    fecha_aplicacion = models.DateTimeField(null=True, blank=True)
+
+    def calcular_nueva_cuota(self, cuota_actual):
+        from decimal import ROUND_HALF_UP
+        cuota = Decimal(cuota_actual or 0)
+        val = Decimal(self.valor or 0)
+        if self.tipo_aumento == 'MONTO_NUEVO':
+            nueva = val
+        elif self.tipo_aumento == 'AUMENTO_FIJO':
+            nueva = cuota + val
+        elif self.tipo_aumento == 'PORCENTAJE':
+            nueva = cuota * (Decimal('1') + (val / Decimal('100')))
+        else:
+            nueva = cuota
+        if nueva < 0:
+            nueva = Decimal('0.00')
+        return nueva.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+
+    def __str__(self):
+        return f"Aumento {self.mes_vigencia.strftime('%Y-%m')} ({self.get_estado_display()}) - {self.residencial.nombre}"
+
+
+class DetalleAumentoCuota(models.Model):
+    ESTADOS = (
+        ('PROGRAMADO', 'Programado'),
+        ('APLICADO', 'Aplicado'),
+        ('CANCELADO', 'Cancelado'),
+    )
+
+    aumento = models.ForeignKey(AumentoCuotaProgramado, on_delete=models.CASCADE, related_name='detalles')
+    apartamento = models.ForeignKey(Apartamento, on_delete=models.CASCADE, related_name='historial_cuotas')
+    cuota_anterior = models.DecimalField(max_digits=10, decimal_places=2)
+    cuota_nueva = models.DecimalField(max_digits=10, decimal_places=2)
+    estado = models.CharField(max_length=15, choices=ESTADOS, default='PROGRAMADO')
+    fecha_aplicacion = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        unique_together = ('aumento', 'apartamento')
+
+    def __str__(self):
+        return f"{self.apartamento.numero}: {self.cuota_anterior} -> {self.cuota_nueva} ({self.estado})"
+
+
+class Amonestacion(models.Model):
+    TIPOS = (
+        ('MONETARIA', 'Monetaria'),
+        ('SUSPENSION', 'Suspensión de Área Social'),
+        ('AMBAS', 'Monetaria y Suspensión'),
+    )
+    ESTADOS = (
+        ('ACTIVA', 'Activa'),
+        ('ANULADA', 'Anulada'),
+    )
+
+    residencial = models.ForeignKey(Residencial, on_delete=models.CASCADE, related_name='amonestaciones')
+    apartamento = models.ForeignKey(Apartamento, on_delete=models.CASCADE, related_name='amonestaciones')
+    tipo = models.CharField(max_length=15, choices=TIPOS)
+    motivo = models.TextField()
+    fecha = models.DateField(default=timezone.now)
+
+    monto = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    fecha_inicio_suspension = models.DateField(null=True, blank=True)
+    fecha_fin_suspension = models.DateField(null=True, blank=True)
+
+    factura_generada = models.ForeignKey(
+        Factura, on_delete=models.SET_NULL, null=True, blank=True, related_name='amonestacion_origen'
+    )
+    estado = models.CharField(max_length=15, choices=ESTADOS, default='ACTIVA')
+
+    creado_por = models.ForeignKey(
+        Usuario, on_delete=models.SET_NULL, null=True, blank=True, related_name='amonestaciones_creadas'
+    )
+    fecha_creacion = models.DateTimeField(auto_now_add=True)
+
+    anulado_por = models.ForeignKey(
+        Usuario, on_delete=models.SET_NULL, null=True, blank=True, related_name='amonestaciones_anuladas'
+    )
+    fecha_anulacion = models.DateTimeField(null=True, blank=True)
+    motivo_anulacion = models.TextField(blank=True, null=True)
+
+    def __str__(self):
+        return f"Amonestación {self.apartamento.numero} ({self.get_tipo_display()}) - {self.get_estado_display()}"
+
+
+class GestionMora(models.Model):
+    TIPOS = (
+        ('CONDONACION', 'Condonación'),
+        ('AJUSTE', 'Ajuste por acuerdo'),
+    )
+    ESTADOS = (
+        ('ACTIVO', 'Activo'),
+        ('REVERTIDO', 'Revertido'),
+    )
+
+    residencial = models.ForeignKey(Residencial, on_delete=models.CASCADE, related_name='gestiones_mora')
+    apartamento = models.ForeignKey(Apartamento, on_delete=models.CASCADE, related_name='gestiones_mora')
+    factura = models.ForeignKey(Factura, on_delete=models.SET_NULL, null=True, blank=True, related_name='gestiones_mora')
+    mes = models.DateField(help_text="Primer día del mes al que corresponde la mora")
+    tipo = models.CharField(max_length=15, choices=TIPOS)
+
+    monto_mora_original = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal('0.00'))
+    monto_mora_nuevo = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal('0.00'))
+    excedente_saldo_favor = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal('0.00'))
+    motivo = models.TextField()
+    estado = models.CharField(max_length=15, choices=ESTADOS, default='ACTIVO')
+
+    realizado_por = models.ForeignKey(
+        Usuario, on_delete=models.SET_NULL, null=True, blank=True, related_name='gestiones_mora_realizadas'
+    )
+    rol_ejecutor = models.CharField(max_length=25)
+    fecha_creacion = models.DateTimeField(auto_now_add=True)
+
+    revertido_por = models.ForeignKey(
+        Usuario, on_delete=models.SET_NULL, null=True, blank=True, related_name='gestiones_mora_revertidas'
+    )
+    rol_reversion = models.CharField(max_length=25, blank=True, null=True)
+    fecha_reversion = models.DateTimeField(null=True, blank=True)
+    motivo_reversion = models.TextField(blank=True, null=True)
+
+    def __str__(self):
+        return f"{self.get_tipo_display()} Apto {self.apartamento.numero} ({self.mes.strftime('%Y-%m')}) - {self.get_estado_display()}"

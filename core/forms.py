@@ -4,7 +4,7 @@ from django.core.exceptions import ValidationError
 from django.utils import timezone
 from datetime import timedelta, datetime
 # IMPORTANTE: Agregamos Usuario a esta lista y quitamos la importación de 'auth.User'
-from .models import Reserva, AreaSocial, BloqueoFecha, LecturaGas, Apartamento, Gasto, Aviso, Usuario, Incidencia, ReportePago, IngresoExtraordinario, Residencial, PlanSuscripcion, ProductoMarketplace, CategoriaMarketplace, Empleado, PagoNomina, Visita, Categoria
+from .models import Reserva, AreaSocial, BloqueoFecha, LecturaGas, Apartamento, Gasto, Aviso, Usuario, Incidencia, ReportePago, IngresoExtraordinario, Residencial, PlanSuscripcion, ProductoMarketplace, CategoriaMarketplace, Empleado, PagoNomina, Visita, Categoria, AumentoCuotaProgramado, Amonestacion
 
 # ==========================================
 # 1. FORMULARIO DE RESERVAS
@@ -418,3 +418,133 @@ class VisitaForm(forms.ModelForm):
             'placa_vehiculo': 'Placa del Vehículo (Si aplica)',
             'fecha_esperada': 'Fecha Esperada',
         }
+
+
+# ---------------------------------------------------------
+# AUMENTO PROGRAMADO DE CUOTAS DE MANTENIMIENTO
+# ---------------------------------------------------------
+class AumentoCuotaForm(forms.ModelForm):
+    apartamentos = forms.ModelMultipleChoiceField(
+        queryset=Apartamento.objects.none(),
+        required=False,
+        label="Apartamentos seleccionados",
+        widget=forms.CheckboxSelectMultiple()
+    )
+    mes_vigencia = forms.DateField(
+        input_formats=['%Y-%m', '%Y-%m-%d'],
+        label="Mes de vigencia",
+        widget=forms.DateInput(format='%Y-%m', attrs={'type': 'month', 'class': 'form-control'})
+    )
+
+    class Meta:
+        model = AumentoCuotaProgramado
+        fields = ['alcance', 'tipo_aumento', 'valor', 'mes_vigencia', 'motivo']
+        widgets = {
+            'alcance': forms.Select(attrs={'class': 'form-select', 'id': 'id_alcance'}),
+            'tipo_aumento': forms.Select(attrs={'class': 'form-select', 'id': 'id_tipo_aumento'}),
+            'valor': forms.NumberInput(attrs={'class': 'form-control', 'step': '0.01', 'min': '0.01', 'placeholder': '0.00'}),
+            'motivo': forms.TextInput(attrs={'class': 'form-control', 'placeholder': 'Ej: Ajuste anual por inflación / mantenimiento'}),
+        }
+        labels = {
+            'alcance': 'Aplicar a',
+            'tipo_aumento': 'Tipo de ajuste',
+            'valor': 'Valor ($ o %)',
+            'motivo': 'Motivo / Nota (Opcional)',
+        }
+
+    def __init__(self, user, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if user and user.residencial:
+            self.fields['apartamentos'].queryset = Apartamento.objects.filter(
+                residencial=user.residencial
+            ).order_by('numero')
+
+    def clean_valor(self):
+        valor = self.cleaned_data.get('valor')
+        if valor is None or valor <= 0:
+            raise ValidationError("El valor debe ser mayor a 0.")
+        return valor
+
+    def clean_mes_vigencia(self):
+        mes = self.cleaned_data.get('mes_vigencia')
+        if mes:
+            mes = mes.replace(day=1)
+            primer_dia_actual = timezone.now().date().replace(day=1)
+            if mes <= primer_dia_actual:
+                raise ValidationError("El mes de vigencia debe ser un mes futuro (posterior al mes actual).")
+        return mes
+
+    def clean(self):
+        cleaned_data = super().clean()
+        alcance = cleaned_data.get('alcance')
+        apartamentos = cleaned_data.get('apartamentos')
+        if alcance == 'SELECCION' and (not apartamentos or len(apartamentos) == 0):
+            self.add_error('apartamentos', "Debes seleccionar al menos un apartamento cuando el alcance es por selección.")
+        return cleaned_data
+
+
+# ---------------------------------------------------------
+# MÓDULO DE AMONESTACIONES A APARTAMENTOS
+# ---------------------------------------------------------
+class AmonestacionForm(forms.ModelForm):
+    class Meta:
+        model = Amonestacion
+        fields = [
+            'apartamento', 'tipo', 'fecha', 'motivo',
+            'monto', 'fecha_inicio_suspension', 'fecha_fin_suspension'
+        ]
+        widgets = {
+            'apartamento': forms.Select(attrs={'class': 'form-select'}),
+            'tipo': forms.Select(attrs={'class': 'form-select', 'id': 'id_tipo_amonestacion'}),
+            'fecha': forms.DateInput(attrs={'type': 'date', 'class': 'form-control'}),
+            'motivo': forms.Textarea(attrs={'class': 'form-control', 'rows': 2, 'placeholder': 'Describe el motivo de la amonestación...'}),
+            'monto': forms.NumberInput(attrs={'class': 'form-control', 'step': '0.01', 'min': '0.01', 'placeholder': '0.00'}),
+            'fecha_inicio_suspension': forms.DateInput(attrs={'type': 'date', 'class': 'form-control'}),
+            'fecha_fin_suspension': forms.DateInput(attrs={'type': 'date', 'class': 'form-control'}),
+        }
+        labels = {
+            'apartamento': 'Apartamento',
+            'tipo': 'Tipo de amonestación',
+            'fecha': 'Fecha de la amonestación',
+            'motivo': 'Motivo',
+            'monto': 'Monto de la multa ($)',
+            'fecha_inicio_suspension': 'Inicio de suspensión',
+            'fecha_fin_suspension': 'Fin de suspensión',
+        }
+
+    def __init__(self, user, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if user and user.residencial:
+            self.fields['apartamento'].queryset = Apartamento.objects.filter(
+                residencial=user.residencial
+            ).order_by('numero')
+        self.fields['fecha'].initial = timezone.now().date()
+
+    def clean(self):
+        cleaned_data = super().clean()
+        tipo = cleaned_data.get('tipo')
+        apartamento = cleaned_data.get('apartamento')
+        monto = cleaned_data.get('monto')
+        inicio = cleaned_data.get('fecha_inicio_suspension')
+        fin = cleaned_data.get('fecha_fin_suspension')
+
+        if tipo in ['MONETARIA', 'AMBAS']:
+            if monto is None or monto <= 0:
+                self.add_error('monto', "Debes indicar un monto mayor a 0 para amonestaciones monetarias.")
+            if apartamento and not apartamento.habitantes.exists():
+                self.add_error('apartamento', "Este apartamento no tiene usuarios asignados para generar el cargo.")
+        else:
+            cleaned_data['monto'] = None
+
+        if tipo in ['SUSPENSION', 'AMBAS']:
+            if not inicio:
+                self.add_error('fecha_inicio_suspension', "Debes indicar la fecha de inicio de la suspensión.")
+            if not fin:
+                self.add_error('fecha_fin_suspension', "Debes indicar la fecha de fin de la suspensión.")
+            if inicio and fin and fin < inicio:
+                self.add_error('fecha_fin_suspension', "La fecha de fin no puede ser anterior a la fecha de inicio.")
+        else:
+            cleaned_data['fecha_inicio_suspension'] = None
+            cleaned_data['fecha_fin_suspension'] = None
+
+        return cleaned_data

@@ -107,7 +107,15 @@
         <div class="card shadow-sm border-0">
             <div class="card-header bg-white border-bottom py-3 d-flex justify-content-between align-items-center">
                 <h5 class="mb-0 fw-bold"><i class="bi bi-receipt me-2 text-primary"></i>Historial de Facturación (SaaS)</h5>
-                <button class="btn btn-sm btn-outline-primary"><i class="bi bi-plus"></i> Generar Factura Manual</button>
+                {% if suscripcion.estado == 'ACTIVA' %}
+                    <button class="btn btn-sm btn-primary fw-bold" data-bs-toggle="modal" data-bs-target="#generarFacturaModal">
+                        <i class="bi bi-plus"></i> Generar Factura Manual
+                    </button>
+                {% else %}
+                    <button class="btn btn-sm btn-outline-secondary" disabled title="Solo se facturan suscripciones ACTIVAS">
+                        <i class="bi bi-plus"></i> Generar Factura Manual ({{ suscripcion.get_estado_display }})
+                    </button>
+                {% endif %}
             </div>
             <div class="card-body p-0">
                 <div class="table-responsive">
@@ -118,29 +126,60 @@
                                 <th>Concepto</th>
                                 <th>Monto</th>
                                 <th>Vence</th>
-                                <th class="text-end pe-4">Estado</th>
+                                <th>Estado</th>
+                                <th class="text-end pe-4">Acciones</th>
                             </tr>
                         </thead>
                         <tbody>
                             {% for fac in facturas %}
                             <tr>
                                 <td class="ps-4 fw-bold">{{ fac.fecha_emision|date:"d M y" }}</td>
-                                <td>{{ fac.concepto }}</td>
-                                <td class="fw-bold">${{ fac.monto }}</td>
+                                <td>
+                                    {{ fac.concepto }}
+                                    {% if fac.periodo %}
+                                        <div><small class="text-muted">Período: {{ fac.periodo|date:"m/Y" }}</small></div>
+                                    {% endif %}
+                                </td>
+                                <td class="fw-bold">${{ fac.monto|floatformat:2 }}</td>
                                 <td>{{ fac.fecha_vencimiento|date:"d M y" }}</td>
-                                <td class="text-end pe-4">
+                                <td>
                                     {% if fac.estado == 'PAGADA' %}
                                         <span class="badge bg-success">PAGADA</span>
+                                        {% if fac.fecha_pago %}
+                                            <div><small class="text-muted">{{ fac.fecha_pago|date:"d M y" }}</small></div>
+                                        {% endif %}
                                     {% elif fac.estado == 'PENDIENTE' %}
                                         <span class="badge bg-warning text-dark">PENDIENTE</span>
+                                    {% elif fac.estado == 'CANCELADA' %}
+                                        <span class="badge bg-secondary">ANULADA</span>
                                     {% else %}
                                         <span class="badge bg-danger">{{ fac.estado }}</span>
+                                    {% endif %}
+                                </td>
+                                <td class="text-end pe-4">
+                                    {% if fac.estado == 'PENDIENTE' or fac.estado == 'VENCIDA' %}
+                                        <form action="{% url 'marcar_factura_saas_pagada' fac.id %}" method="post" class="d-inline" onsubmit="return confirm('¿Marcar esta factura como PAGADA?')">
+                                            {% csrf_token %}
+                                            <input type="hidden" name="next" value="detalle_cliente">
+                                            <button type="submit" class="btn btn-sm btn-success" title="Marcar como Pagada">
+                                                <i class="bi bi-check-lg"></i> Pagada
+                                            </button>
+                                        </form>
+                                        <form action="{% url 'anular_factura_saas' fac.id %}" method="post" class="d-inline" onsubmit="return confirm('¿Anular esta factura SaaS?')">
+                                            {% csrf_token %}
+                                            <input type="hidden" name="next" value="detalle_cliente">
+                                            <button type="submit" class="btn btn-sm btn-outline-danger" title="Anular Factura">
+                                                <i class="bi bi-x-lg"></i>
+                                            </button>
+                                        </form>
+                                    {% else %}
+                                        <span class="text-muted small">—</span>
                                     {% endif %}
                                 </td>
                             </tr>
                             {% empty %}
                             <tr>
-                                <td colspan="5" class="text-center py-5 text-muted">
+                                <td colspan="6" class="text-center py-5 text-muted">
                                     Este cliente aún no tiene facturas de suscripción emitidas.
                                 </td>
                             </tr>
@@ -177,6 +216,43 @@
                         </select>
                     </div>
                     <button type="submit" class="btn btn-primary w-100 fw-bold">Actualizar Plan</button>
+                </form>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- Modal Generar Factura Manual -->
+<div class="modal fade" id="generarFacturaModal" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog">
+        <div class="modal-content">
+            <div class="modal-header bg-dark text-white">
+                <h5 class="modal-title fw-bold"><i class="bi bi-receipt me-2"></i>Generar Factura SaaS Manual</h5>
+                <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal" aria-label="Close"></button>
+            </div>
+            <div class="modal-body">
+                <form action="{% url 'generar_factura_saas_manual' residencial.id %}" method="post">
+                    {% csrf_token %}
+                    <div class="mb-3">
+                        <label class="form-label fw-bold small text-muted">PERÍODO A FACTURAR</label>
+                        <input type="month" name="periodo" class="form-control" value="{{ periodo_actual }}" required>
+                    </div>
+                    <div class="mb-3">
+                        <label class="form-label fw-bold small text-muted">CONCEPTO (OPCIONAL)</label>
+                        <input type="text" name="concepto" class="form-control" placeholder="Mensualidad SaaS">
+                    </div>
+                    <div class="row">
+                        <div class="col-md-6 mb-3">
+                            <label class="form-label fw-bold small text-muted">MONTO ($)</label>
+                            <input type="number" step="0.01" min="0.01" name="monto" class="form-control" value="{{ mensualidad_estimada|stringformat:'s' }}" required>
+                            <small class="text-muted">Calculado: ${{ mensualidad_estimada|floatformat:2 }}</small>
+                        </div>
+                        <div class="col-md-6 mb-3">
+                            <label class="form-label fw-bold small text-muted">FECHA VENCIMIENTO</label>
+                            <input type="date" name="fecha_vencimiento" class="form-control" value="{{ fecha_vencimiento_default }}" required>
+                        </div>
+                    </div>
+                    <button type="submit" class="btn btn-primary w-100 fw-bold">Emitir Factura</button>
                 </form>
             </div>
         </div>

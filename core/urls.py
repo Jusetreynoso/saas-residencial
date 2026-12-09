@@ -31,9 +31,13 @@ urlpatterns = [
     path('facturacion/gas/eliminar-factura/<int:factura_id>/', views.eliminar_factura_gas, name='eliminar_factura_gas'),
 
     path('facturacion/generar-cuotas/', views.generar_cuotas_masivas, name='generar_cuotas_masivas'),
+    path('finanzas/aumentos-cuota/', views.programar_aumento_cuota, name='programar_aumento_cuota'),
+    path('finanzas/aumentos-cuota/editar/<int:aumento_id>/', views.editar_aumento_cuota, name='editar_aumento_cuota'),
+    path('finanzas/aumentos-cuota/cancelar/<int:aumento_id>/', views.cancelar_aumento_cuota, name='cancelar_aumento_cuota'),
 
     # ... tus otras rutas ...
     path('finanzas/cobros/', views.cuentas_por_cobrar, name='cuentas_por_cobrar'),
+    path('finanzas/recordatorios-pago/', views.recordatorios_pago, name='recordatorios_pago'),
 
     path('finanzas/pagar/<int:factura_id>/', views.registrar_pago, name='registrar_pago'),
 
@@ -62,6 +66,8 @@ urlpatterns = [
     path('vecinos/clave/<int:user_id>/', views.cambiar_clave_vecino, name='cambiar_clave_vecino'),
 
     path('aplicar-moras/', views.aplicar_moras, name='aplicar_moras'),
+    path('finanzas/moras/gestion/', views.gestionar_moras, name='gestionar_moras'),
+    path('finanzas/moras/revertir/<int:gestion_id>/', views.revertir_gestion_mora_view, name='revertir_gestion_mora'),
 
     path('registrar-abono/', views.registrar_abono, name='registrar_abono'),
 
@@ -130,7 +136,13 @@ urlpatterns = [
     path('saas/cliente/<int:residencial_id>/estado/<str:nuevo_estado>/', views_saas.cambiar_estado_suscripcion, name='cambiar_estado_suscripcion'),
     path('saas/cliente/<int:residencial_id>/plan/', views_saas.cambiar_plan_suscripcion, name='cambiar_plan_suscripcion'),
     path('saas/cliente/<int:residencial_id>/seguridad/toggle/', views_saas.toggle_modulo_seguridad, name='toggle_modulo_seguridad'),
+    path('saas/cliente/<int:residencial_id>/generar-factura/', views_saas.generar_factura_saas_manual, name='generar_factura_saas_manual'),
     path('saas/facturacion/', views_saas.facturacion_b2b, name='facturacion_b2b'),
+    path('saas/facturacion/pagar/<int:factura_id>/', views_saas.marcar_factura_saas_pagada, name='marcar_factura_saas_pagada'),
+    path('saas/facturacion/anular/<int:factura_id>/', views_saas.anular_factura_saas, name='anular_factura_saas'),
+    path('finanzas/mi-suscripcion/', views.mis_facturas_saas, name='mis_facturas_saas'),
+    path('amonestaciones/', views.gestionar_amonestaciones, name='gestionar_amonestaciones'),
+    path('amonestaciones/anular/<int:amonestacion_id>/', views.anular_amonestacion, name='anular_amonestacion'),
     path('saas/usuarios/', views_saas.directorio_global_usuarios, name='directorio_global_usuarios'),
     path('saas/usuarios/reset-clave/<int:usuario_id>/', views_saas.resetear_clave_superadmin, name='resetear_clave_superadmin'),
 ]

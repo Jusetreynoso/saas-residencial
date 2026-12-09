@@ -1,0 +1,228 @@
+{% load custom_filters %}
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <title>Amonestaciones a Apartamentos</title>
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.0/font/bootstrap-icons.css">
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+    <style>
+        body { background-color: #f8f9fa; font-family: 'Inter', sans-serif; }
+        .card { border-radius: 12px; }
+    </style>
+</head>
+<body class="bg-light">
+<nav class="navbar navbar-expand-lg navbar-dark bg-primary mb-4 shadow">
+    <div class="container">
+        <a class="navbar-brand fw-bold" href="{% url 'dashboard' %}">🏢 Sistema Residencial</a>
+        <a href="{% url 'dashboard' %}" class="btn btn-outline-light btn-sm fw-bold">← Volver al Dashboard</a>
+    </div>
+</nav>
+
+<div class="container pb-5">
+    {% if messages %}
+        {% for message in messages %}
+            <div class="alert alert-{% if message.tags == 'error' %}danger{% else %}{{ message.tags }}{% endif %} alert-dismissible fade show" role="alert">
+                {{ message }}
+                <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button>
+            </div>
+        {% endfor %}
+    {% endif %}
+
+    <div class="row g-4">
+        <div class="col-lg-5">
+            <div class="card shadow-sm border-0 border-top border-danger border-4">
+                <div class="card-header bg-white py-3">
+                    <h5 class="mb-0 fw-bold text-danger">⚠️ Nueva Amonestación</h5>
+                </div>
+                <div class="card-body">
+                    <form method="post">
+                        {% csrf_token %}
+                        {% if form.non_field_errors %}
+                            <div class="alert alert-danger small">{{ form.non_field_errors }}</div>
+                        {% endif %}
+
+                        <div class="mb-3">
+                            <label class="form-label fw-bold">{{ form.apartamento.label }}</label>
+                            {{ form.apartamento }}
+                            {% if form.apartamento.errors %}<div class="text-danger small">{{ form.apartamento.errors }}</div>{% endif %}
+                        </div>
+
+                        <div class="row">
+                            <div class="col-md-6 mb-3">
+                                <label class="form-label fw-bold">{{ form.tipo.label }}</label>
+                                {{ form.tipo }}
+                                {% if form.tipo.errors %}<div class="text-danger small">{{ form.tipo.errors }}</div>{% endif %}
+                            </div>
+                            <div class="col-md-6 mb-3">
+                                <label class="form-label fw-bold">{{ form.fecha.label }}</label>
+                                {{ form.fecha }}
+                                {% if form.fecha.errors %}<div class="text-danger small">{{ form.fecha.errors }}</div>{% endif %}
+                            </div>
+                        </div>
+
+                        <div class="mb-3" id="bloque-monto">
+                            <label class="form-label fw-bold">{{ form.monto.label }}</label>
+                            {{ form.monto }}
+                            <div class="form-text">Genera un cargo pendiente sin mora para el apartamento.</div>
+                            {% if form.monto.errors %}<div class="text-danger small">{{ form.monto.errors }}</div>{% endif %}
+                        </div>
+
+                        <div class="row" id="bloque-suspension" style="display: none;">
+                            <div class="col-md-6 mb-3">
+                                <label class="form-label fw-bold">{{ form.fecha_inicio_suspension.label }}</label>
+                                {{ form.fecha_inicio_suspension }}
+                                {% if form.fecha_inicio_suspension.errors %}<div class="text-danger small">{{ form.fecha_inicio_suspension.errors }}</div>{% endif %}
+                            </div>
+                            <div class="col-md-6 mb-3">
+                                <label class="form-label fw-bold">{{ form.fecha_fin_suspension.label }}</label>
+                                {{ form.fecha_fin_suspension }}
+                                {% if form.fecha_fin_suspension.errors %}<div class="text-danger small">{{ form.fecha_fin_suspension.errors }}</div>{% endif %}
+                            </div>
+                        </div>
+
+                        <div class="mb-3">
+                            <label class="form-label fw-bold">{{ form.motivo.label }}</label>
+                            {{ form.motivo }}
+                            {% if form.motivo.errors %}<div class="text-danger small">{{ form.motivo.errors }}</div>{% endif %}
+                        </div>
+
+                        <button type="submit" class="btn btn-danger w-100 fw-bold">Registrar Amonestación</button>
+                    </form>
+                </div>
+            </div>
+        </div>
+
+        <div class="col-lg-7">
+            <div class="card shadow-sm border-0">
+                <div class="card-header bg-white py-3">
+                    <h5 class="mb-0 fw-bold">📜 Historial de Amonestaciones</h5>
+                </div>
+                <div class="card-body p-0">
+                    <div class="table-responsive">
+                        <table class="table table-hover align-middle mb-0">
+                            <thead class="table-light small text-uppercase text-muted">
+                                <tr>
+                                    <th class="ps-3">Apto / Fecha</th>
+                                    <th>Tipo y Detalle</th>
+                                    <th>Estado</th>
+                                    <th class="text-end pe-3">Acción</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                {% for aum in amonestaciones %}
+                                <tr>
+                                    <td class="ps-3">
+                                        <div class="fw-bold">Apto {{ aum.apartamento.numero }}</div>
+                                        <small class="text-muted">{{ aum.fecha|date:"d/m/Y" }}</small>
+                                    </td>
+                                    <td>
+                                        <span class="badge bg-light text-dark border mb-1">{{ aum.get_tipo_display }}</span>
+                                        <div class="small">{{ aum.motivo }}</div>
+                                        {% if aum.monto %}
+                                            <div class="small fw-bold text-danger">Cargo: {{ aum.monto|dinero }}
+                                                {% if aum.factura_generada %}({{ aum.factura_generada.get_estado_display }}){% endif %}
+                                            </div>
+                                        {% endif %}
+                                        {% if aum.fecha_inicio_suspension %}
+                                            <div class="small text-warning text-dark">
+                                                Suspensión: {{ aum.fecha_inicio_suspension|date:"d/m/Y" }} al {{ aum.fecha_fin_suspension|date:"d/m/Y" }}
+                                            </div>
+                                        {% endif %}
+                                        {% if aum.reservas_conflicto %}
+                                            <div class="alert alert-warning p-2 mt-2 mb-0 small">
+                                                <strong>Reservas aprobadas en este período:</strong>
+                                                {% for r in aum.reservas_conflicto %}
+                                                    <div class="d-flex justify-content-between align-items-center mt-1">
+                                                        <span>{{ r.area_social.nombre }} ({{ r.fecha_solicitud|date:"d/m/Y" }})</span>
+                                                        <a href="{% url 'cancelar_reserva' r.id %}" class="btn btn-xs btn-outline-danger py-0 px-1"
+                                                           onclick="return confirm('¿Cancelar esta reserva aprobada por suspensión del apartamento?')">
+                                                            Cancelar Reserva
+                                                        </a>
+                                                    </div>
+                                                {% endfor %}
+                                            </div>
+                                        {% endif %}
+                                        {% if aum.estado == 'ANULADA' %}
+                                            <div class="small text-muted mt-1">
+                                                <em>Anulada por {{ aum.anulado_por.username|default:"Admin" }} ({{ aum.fecha_anulacion|date:"d/m/Y" }}): {{ aum.motivo_anulacion }}</em>
+                                            </div>
+                                        {% endif %}
+                                    </td>
+                                    <td>
+                                        {% if aum.estado == 'ACTIVA' %}
+                                            <span class="badge bg-danger">ACTIVA</span>
+                                        {% else %}
+                                            <span class="badge bg-secondary">ANULADA</span>
+                                        {% endif %}
+                                    </td>
+                                    <td class="text-end pe-3">
+                                        {% if aum.estado == 'ACTIVA' %}
+                                            <button class="btn btn-sm btn-outline-dark" data-bs-toggle="modal" data-bs-target="#anularModal{{ aum.id }}">
+                                                Anular
+                                            </button>
+                                        {% else %}
+                                            <span class="text-muted small">—</span>
+                                        {% endif %}
+                                    </td>
+                                </tr>
+                                {% empty %}
+                                <tr>
+                                    <td colspan="4" class="text-center py-4 text-muted">No hay amonestaciones registradas.</td>
+                                </tr>
+                                {% endfor %}
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
+{% for aum in amonestaciones %}
+{% if aum.estado == 'ACTIVA' %}
+<div class="modal fade" id="anularModal{{ aum.id }}" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog">
+        <div class="modal-content">
+            <div class="modal-header bg-dark text-white">
+                <h5 class="modal-title fw-bold">Anular Amonestación #{{ aum.id }} (Apto {{ aum.apartamento.numero }})</h5>
+                <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal" aria-label="Close"></button>
+            </div>
+            <div class="modal-body">
+                <form action="{% url 'anular_amonestacion' aum.id %}" method="post">
+                    {% csrf_token %}
+                    <div class="mb-3">
+                        <label class="form-label fw-bold">Motivo de anulación</label>
+                        <textarea name="motivo_anulacion" class="form-control" rows="3" required placeholder="Indica el motivo de la anulación..."></textarea>
+                    </div>
+                    <button type="submit" class="btn btn-danger w-100 fw-bold">Confirmar Anulación</button>
+                </form>
+            </div>
+        </div>
+    </div>
+</div>
+{% endif %}
+{% endfor %}
+
+<script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/js/bootstrap.bundle.min.js"></script>
+<script>
+    document.addEventListener("DOMContentLoaded", function () {
+        const tipoSelect = document.getElementById("id_tipo_amonestacion");
+        const bloqueMonto = document.getElementById("bloque-monto");
+        const bloqueSusp = document.getElementById("bloque-suspension");
+        function toggleCampos() {
+            if (!tipoSelect) return;
+            const v = tipoSelect.value;
+            bloqueMonto.style.display = (v === "MONETARIA" || v === "AMBAS") ? "block" : "none";
+            bloqueSusp.style.display = (v === "SUSPENSION" || v === "AMBAS") ? "flex" : "none";
+        }
+        if (tipoSelect) {
+            tipoSelect.addEventListener("change", toggleCampos);
+            toggleCampos();
+        }
+    });
+</script>
+</body>
+</html>

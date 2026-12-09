@@ -1,0 +1,160 @@
+{% load custom_filters %}
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <title>Recordatorios de Pago de Mantenimiento</title>
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.0/font/bootstrap-icons.css">
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+    <style>
+        body { background-color: #f8f9fa; font-family: 'Inter', sans-serif; }
+        .card { border-radius: 12px; }
+    </style>
+</head>
+<body class="bg-light">
+<nav class="navbar navbar-expand-lg navbar-dark bg-primary mb-4 shadow">
+    <div class="container">
+        <a class="navbar-brand fw-bold" href="{% url 'dashboard' %}">🏢 Sistema Residencial</a>
+        <a href="{% url 'dashboard' %}" class="btn btn-outline-light btn-sm fw-bold">← Volver al Dashboard</a>
+    </div>
+</nav>
+
+<div class="container pb-5">
+    {% if messages %}
+        {% for message in messages %}
+            <div class="alert alert-{% if message.tags == 'error' %}danger{% else %}{{ message.tags }}{% endif %} alert-dismissible fade show" role="alert">
+                {{ message }}
+                <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button>
+            </div>
+        {% endfor %}
+    {% endif %}
+
+    <div class="row g-4">
+        <div class="col-lg-5">
+            <div class="card shadow-sm border-0 border-top border-success border-4">
+                <div class="card-header bg-white py-3">
+                    <h5 class="mb-0 fw-bold text-success">📲 Configurar Recordatorios</h5>
+                </div>
+                <div class="card-body">
+                    {% if deudores %}
+                    <form method="post">
+                        {% csrf_token %}
+                        <div class="mb-3">
+                            <div class="d-flex justify-content-between align-items-center mb-1">
+                                <label class="form-label fw-bold mb-0">Apartamentos con deuda de mantenimiento</label>
+                                <div>
+                                    <button type="button" class="btn btn-link btn-sm p-0 me-2" onclick="toggleTodos(true)">Todos</button>
+                                    <button type="button" class="btn btn-link btn-sm p-0 text-secondary" onclick="toggleTodos(false)">Ninguno</button>
+                                </div>
+                            </div>
+                            <div class="border rounded p-2 bg-light" style="max-height: 220px; overflow-y: auto;">
+                                {% for d in deudores %}
+                                <div class="form-check">
+                                    <input class="form-check-input check-apto" type="checkbox" name="apartamentos"
+                                           value="{{ d.apartamento.id }}" id="apto{{ d.apartamento.id }}"
+                                           {% if d.apartamento.id|stringformat:"s" in seleccionados_ids %}checked{% endif %}>
+                                    <label class="form-check-label d-flex justify-content-between w-100" for="apto{{ d.apartamento.id }}">
+                                        <span><strong>Apto {{ d.apartamento.numero }}</strong></span>
+                                        <span class="text-danger fw-bold">RD${{ d.monto_str }}</span>
+                                    </label>
+                                </div>
+                                {% endfor %}
+                            </div>
+                        </div>
+
+                        <div class="mb-3">
+                            <label class="form-label fw-bold">Mensaje predeterminado (editable)</label>
+                            <textarea name="plantilla_mensaje" class="form-control" rows="4" required>{{ plantilla_mensaje }}</textarea>
+                            <div class="form-text">
+                                Variables disponibles: <code>{apartamento}</code> y <code>{monto}</code>. No incluye nombres personales.
+                            </div>
+                        </div>
+
+                        <button type="submit" class="btn btn-success w-100 fw-bold">
+                            Generar Recordatorios
+                        </button>
+                    </form>
+                    {% else %}
+                    <div class="text-center py-4 text-muted">
+                        🎉 No hay apartamentos con deuda pendiente de mantenimiento.
+                    </div>
+                    {% endif %}
+                </div>
+            </div>
+        </div>
+
+        <div class="col-lg-7">
+            <div class="card shadow-sm border-0">
+                <div class="card-header bg-white py-3 d-flex justify-content-between align-items-center">
+                    <h5 class="mb-0 fw-bold">💬 Mensajes Listos para Enviar</h5>
+                    <span class="badge bg-success">{{ recordatorios|length }}</span>
+                </div>
+                <div class="card-body">
+                    {% for rec in recordatorios %}
+                        <div class="border rounded p-3 mb-3 bg-white shadow-sm">
+                            <div class="d-flex justify-content-between align-items-center mb-2">
+                                <div>
+                                    <span class="fw-bold fs-6">Apto {{ rec.apartamento.numero }}</span>
+                                    <span class="badge bg-danger ms-2">RD${{ rec.monto_str }}</span>
+                                </div>
+                                <div>
+                                    {% if rec.telefono %}
+                                        <span class="badge bg-light text-dark border"><i class="bi bi-telephone"></i> {{ rec.telefono }}</span>
+                                    {% else %}
+                                        <span class="badge bg-warning text-dark">Sin teléfono</span>
+                                    {% endif %}
+                                </div>
+                            </div>
+
+                            <textarea class="form-control form-control-sm mb-2 mensaje-individual" id="msg{{ rec.apartamento.id }}" rows="3"
+                                      data-telefono="{{ rec.telefono_wa }}" data-btn="wa{{ rec.apartamento.id }}">{{ rec.mensaje }}</textarea>
+
+                            <div class="d-flex gap-2 justify-content-end">
+                                <button type="button" class="btn btn-sm btn-outline-secondary" onclick="copiarMensaje('msg{{ rec.apartamento.id }}', this)">
+                                    <i class="bi bi-clipboard"></i> Copiar mensaje
+                                </button>
+                                <a href="{{ rec.wa_url }}" id="wa{{ rec.apartamento.id }}" target="_blank" rel="noopener noreferrer" class="btn btn-sm btn-success fw-bold">
+                                    <i class="bi bi-whatsapp"></i> Abrir en WhatsApp
+                                </a>
+                            </div>
+                        </div>
+                    {% empty %}
+                        <div class="text-center py-4 text-muted">
+                            Selecciona al menos un apartamento con deuda para generar recordatorios.
+                        </div>
+                    {% endfor %}
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/js/bootstrap.bundle.min.js"></script>
+<script>
+    function toggleTodos(estado) {
+        document.querySelectorAll(".check-apto").forEach(cb => cb.checked = estado);
+    }
+
+    function copiarMensaje(textareaId, btn) {
+        const el = document.getElementById(textareaId);
+        if (!el) return;
+        navigator.clipboard.writeText(el.value).then(() => {
+            const original = btn.innerHTML;
+            btn.innerHTML = "✅ Copiado";
+            setTimeout(() => { btn.innerHTML = original; }, 1500);
+        });
+    }
+
+    document.querySelectorAll(".mensaje-individual").forEach(textarea => {
+        textarea.addEventListener("input", function () {
+            const tel = this.dataset.telefono || "";
+            const btn = document.getElementById(this.dataset.btn);
+            if (!btn) return;
+            const base = tel ? ("https://wa.me/" + tel) : "https://wa.me/";
+            btn.href = base + "?text=" + encodeURIComponent(this.value);
+        });
+    });
+</script>
+</body>
+</html>

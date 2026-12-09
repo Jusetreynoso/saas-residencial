@@ -53,7 +53,8 @@
                         <th>Concepto</th>
                         <th>Emisión</th>
                         <th>Monto</th>
-                        <th class="text-end pe-4">Estado</th>
+                        <th>Estado</th>
+                        <th class="text-end pe-4">Acciones</th>
                     </tr>
                 </thead>
                 <tbody>
@@ -65,13 +66,18 @@
                                 {{ fac.residencial.nombre }}
                             </a>
                         </td>
-                        <td>{{ fac.concepto }}</td>
+                        <td>
+                            {{ fac.concepto }}
+                            {% if fac.periodo %}
+                                <div><small class="text-muted">Período: {{ fac.periodo|date:"m/Y" }}</small></div>
+                            {% endif %}
+                        </td>
                         <td>
                             <div class="fw-bold">{{ fac.fecha_emision|date:"d M Y" }}</div>
                             <small class="text-muted">Vence: {{ fac.fecha_vencimiento|date:"d M Y" }}</small>
                         </td>
-                        <td class="fw-bold fs-6">${{ fac.monto }}</td>
-                        <td class="text-end pe-4">
+                        <td class="fw-bold fs-6">${{ fac.monto|floatformat:2 }}</td>
+                        <td>
                             {% if fac.estado == 'PAGADA' %}
                                 <span class="badge bg-success rounded-pill px-3">PAGADA</span>
                             {% elif fac.estado == 'PENDIENTE' %}
@@ -82,10 +88,26 @@
                                 <span class="badge bg-secondary rounded-pill px-3">{{ fac.estado }}</span>
                             {% endif %}
                         </td>
+                        <td class="text-end pe-4">
+                            {% if fac.estado == 'PENDIENTE' or fac.estado == 'VENCIDA' %}
+                                <form action="{% url 'marcar_factura_saas_pagada' fac.id %}" method="post" class="d-inline" onsubmit="return confirm('¿Marcar esta factura como PAGADA?')">
+                                    {% csrf_token %}
+                                    <input type="hidden" name="next" value="facturacion_b2b">
+                                    <button type="submit" class="btn btn-sm btn-success">Pagada</button>
+                                </form>
+                                <form action="{% url 'anular_factura_saas' fac.id %}" method="post" class="d-inline" onsubmit="return confirm('¿Anular esta factura SaaS?')">
+                                    {% csrf_token %}
+                                    <input type="hidden" name="next" value="facturacion_b2b">
+                                    <button type="submit" class="btn btn-sm btn-outline-danger">Anular</button>
+                                </form>
+                            {% else %}
+                                <span class="text-muted small">—</span>
+                            {% endif %}
+                        </td>
                     </tr>
                     {% empty %}
                     <tr>
-                        <td colspan="6" class="text-center py-5 text-muted">
+                        <td colspan="7" class="text-center py-5 text-muted">
                             <i class="bi bi-inbox fs-1 d-block mb-3"></i>
                             <h5>Aún no se han generado facturas SaaS</h5>
                             <p>El sistema automático generará las facturas B2B mes a mes.</p>

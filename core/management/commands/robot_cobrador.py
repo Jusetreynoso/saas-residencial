@@ -1,9 +1,11 @@
+from django.core.management import call_command
 from django.core.management.base import BaseCommand
 from django.utils import timezone
 from datetime import timedelta
 from decimal import Decimal
 from django.db import transaction
 from core.models import Residencial, Apartamento, Factura, Bitacora
+from core.services import aplicar_aumentos_cuota_pendientes, tiene_gestion_mora_activa
 
 class Command(BaseCommand):
     help = 'Robot Cobrador: Generación de Cuotas y Aplicación de Moras Automáticas'
@@ -34,14 +36,23 @@ class Command(BaseCommand):
             # ---------------------------------------------------------
             self.stdout.write(f'  > Revisando moras pendientes...')
             self._aplicar_moras_masivas(residencial, hoy)
-            
+
+        self.stdout.write('\n=== Ejecutando Facturación SaaS (B2B) ===')
+        try:
+            call_command('generar_facturas_saas', stdout=self.stdout, stderr=self.stderr)
+        except Exception as exc:
+            self.stdout.write(self.style.ERROR(f'Error en Facturación SaaS: {exc}'))
+
         self.stdout.write(self.style.SUCCESS('\n=== Robot Cobrador Finalizó con Éxito ==='))
 
     def _generar_cuotas_masivas(self, residencial, mes_actual, anio_actual, hoy):
-        apartamentos = Apartamento.objects.filter(residencial=residencial, monto_cuota__gt=0)
-        contador = 0
-        
         with transaction.atomic():
+            aplicados = aplicar_aumentos_cuota_pendientes(residencial, fecha_referencia=hoy, usuario_ejecutor=None)
+            if aplicados > 0:
+                self.stdout.write(self.style.SUCCESS(f'    - Se aplicaron {aplicados} aumentos de cuota programados.'))
+
+            apartamentos = Apartamento.objects.filter(residencial=residencial, monto_cuota__gt=0)
+            contador = 0
             for apto in apartamentos:
                 dueno = apto.habitantes.first()
                 if not dueno:
@@ -62,6 +73,7 @@ class Command(BaseCommand):
                         tipo='CUOTA',
                         concepto=f"Mantenimiento {timezone.now().strftime('%B %Y')}",
                         monto=apto.monto_cuota,
+                        fecha_emision=hoy,
                         fecha_vencimiento=hoy + timedelta(days=residencial.dias_gracia),
                         estado='PENDIENTE',
                         saldo_pendiente=apto.monto_cuota
@@ -117,6 +129,9 @@ class Command(BaseCommand):
             contador_aplicadas = 0
             
             for factura in facturas_pendientes:
+                if tiene_gestion_mora_activa(factura.usuario.apartamento, factura.fecha_emision):
+                    continue
+
                 aplicar = False
                 
                 if factura.fecha_ultima_mora is None:
@@ -133,6 +148,7 @@ class Command(BaseCommand):
                     
                     factura.monto += recargo
                     factura.saldo_pendiente = saldo + recargo
+                    factura.mora_acumulada = (factura.mora_acumulada or Decimal('0.00')) + recargo
                     texto_mora = f" (+{porcentaje}% Mora)"
                     concepto_base = (factura.concepto or "")[:75]
                     if texto_mora not in (factura.concepto or ""):

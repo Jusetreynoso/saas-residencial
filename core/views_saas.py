@@ -1,17 +1,18 @@
 from django.shortcuts import render, redirect, get_object_or_404
-from django.contrib.auth.decorators import login_required, user_passes_test
+from django.contrib.auth.decorators import user_passes_test
 from django.contrib import messages
 from django.utils import timezone
-from datetime import timedelta
-from django.db.models import Sum, Count
+from datetime import timedelta, datetime
+from decimal import Decimal, InvalidOperation
+from django.db.models import Sum
 from django.db import transaction
 
-from .models import Residencial, SuscripcionResidencial, PlanSuscripcion, Usuario, FacturaSaaS
+from .models import Residencial, SuscripcionResidencial, PlanSuscripcion, Usuario, FacturaSaaS, Bitacora
 from .forms import ResidencialOnboardingForm
-from .services import AnaliticaSaaSService
+from .services import AnaliticaSaaSService, generar_factura_saas_para_suscripcion
 
 def is_superadmin(user):
-    return user.is_superuser
+    return user.is_authenticated and (user.is_superuser or user.rol == 'SUPERADMIN')
 
 @user_passes_test(is_superadmin, login_url='/dashboard/')
 def superadmin_dashboard(request):
@@ -56,12 +57,9 @@ def superadmin_dashboard(request):
     }
     return render(request, 'core/saas/superadmin_dashboard.html', context)
 
-@login_required
+@user_passes_test(is_superadmin, login_url='/dashboard/')
 def iniciar_trial_saas(request, residencial_id):
     """Asigna 30 días de prueba gratuitos a un nuevo residencial"""
-    if request.user.rol != 'SUPERADMIN':
-        return redirect('dashboard')
-        
     residencial = get_object_or_404(Residencial, id=residencial_id)
     plan_base = PlanSuscripcion.objects.filter(activo=True).first() # Asume un plan por defecto
     
@@ -134,12 +132,15 @@ def detalle_cliente(request, residencial_id):
     facturas = residencial.facturas_saas.order_by('-fecha_emision')
     planes_disponibles = PlanSuscripcion.objects.filter(activo=True)
     
+    hoy = timezone.now().date()
     context = {
         'residencial': residencial,
         'suscripcion': sub,
         'mensualidad_estimada': mensualidad,
         'facturas': facturas,
-        'planes_disponibles': planes_disponibles
+        'planes_disponibles': planes_disponibles,
+        'periodo_actual': hoy.strftime('%Y-%m'),
+        'fecha_vencimiento_default': (hoy + timedelta(days=15)).strftime('%Y-%m-%d'),
     }
     return render(request, 'core/saas/cliente_detalle.html', context)
 
@@ -232,11 +233,8 @@ def reporte_inteligencia(request):
     }
     return render(request, 'core/saas/reporte_inteligencia.html', context)
 
-@login_required
+@user_passes_test(is_superadmin, login_url='/dashboard/')
 def directorio_global_usuarios(request):
-    if request.user.rol != 'SUPERADMIN':
-        return redirect('dashboard')
-        
     usuarios = Usuario.objects.all().select_related('residencial', 'apartamento').order_by('residencial__nombre', 'rol')
     
     return render(request, 'core/saas/directorio_global.html', {
@@ -256,11 +254,8 @@ def resetear_clave_superadmin(request, usuario_id):
     
     return redirect('directorio_global_usuarios')
 
-@login_required
+@user_passes_test(is_superadmin, login_url='/dashboard/')
 def toggle_modulo_seguridad(request, residencial_id):
-    if request.user.rol != 'SUPERADMIN':
-        return redirect('dashboard')
-        
     residencial = get_object_or_404(Residencial, pk=residencial_id)
     residencial.modulo_seguridad_activo = not residencial.modulo_seguridad_activo
     residencial.save()
@@ -268,4 +263,119 @@ def toggle_modulo_seguridad(request, residencial_id):
     estado = "Activado" if residencial.modulo_seguridad_activo else "Desactivado"
     messages.success(request, f"Módulo de Seguridad {estado} para {residencial.nombre}.")
     return redirect('detalle_cliente', residencial_id=residencial.id)
+
+
+@user_passes_test(is_superadmin, login_url='/dashboard/')
+def generar_factura_saas_manual(request, residencial_id):
+    residencial = get_object_or_404(Residencial, pk=residencial_id)
+    if request.method != 'POST':
+        return redirect('detalle_cliente', residencial_id=residencial.id)
+
+    if not hasattr(residencial, 'suscripcion'):
+        messages.error(request, "Este residencial no tiene una suscripción asignada.")
+        return redirect('detalle_cliente', residencial_id=residencial.id)
+
+    sub = residencial.suscripcion
+    periodo_raw = (request.POST.get('periodo') or '').strip()
+    vencimiento_raw = (request.POST.get('fecha_vencimiento') or '').strip()
+    concepto = (request.POST.get('concepto') or '').strip()
+    monto_raw = (request.POST.get('monto') or '').strip()
+
+    try:
+        periodo = datetime.strptime(periodo_raw, '%Y-%m').date().replace(day=1)
+    except ValueError:
+        messages.error(request, "Período inválido. Selecciona mes y año válidos.")
+        return redirect('detalle_cliente', residencial_id=residencial.id)
+
+    try:
+        fecha_vencimiento = datetime.strptime(vencimiento_raw, '%Y-%m-%d').date() if vencimiento_raw else (timezone.now().date() + timedelta(days=15))
+    except ValueError:
+        messages.error(request, "Fecha de vencimiento inválida.")
+        return redirect('detalle_cliente', residencial_id=residencial.id)
+
+    monto = None
+    if monto_raw:
+        try:
+            monto = Decimal(monto_raw)
+        except InvalidOperation:
+            messages.error(request, "Monto inválido.")
+            return redirect('detalle_cliente', residencial_id=residencial.id)
+
+    try:
+        factura, created = generar_factura_saas_para_suscripcion(
+            suscripcion=sub,
+            periodo=periodo,
+            fecha_vencimiento=fecha_vencimiento,
+            concepto=concepto or None,
+            monto=monto,
+            usuario_ejecutor=request.user
+        )
+        if created:
+            messages.success(request, f"✅ Factura SaaS #{factura.id} generada por ${factura.monto:,.2f}.")
+        else:
+            messages.warning(
+                request,
+                f"⚠️ Ya existe una factura activa/pendiente/pagada (#{factura.id}) para {residencial.nombre} en {periodo.strftime('%m/%Y')}."
+            )
+    except ValueError as exc:
+        messages.error(request, str(exc))
+
+    return redirect('detalle_cliente', residencial_id=residencial.id)
+
+
+@user_passes_test(is_superadmin, login_url='/dashboard/')
+def marcar_factura_saas_pagada(request, factura_id):
+    factura = get_object_or_404(FacturaSaaS, pk=factura_id)
+    next_url = request.POST.get('next') or 'facturacion_b2b'
+
+    if request.method == 'POST':
+        if factura.estado == 'CANCELADA':
+            messages.error(request, "No se puede marcar como pagada una factura anulada.")
+        elif factura.estado == 'PAGADA':
+            messages.info(request, "Esta factura ya estaba marcada como pagada.")
+        else:
+            with transaction.atomic():
+                factura.estado = 'PAGADA'
+                factura.fecha_pago = timezone.now().date()
+                factura.save(update_fields=['estado', 'fecha_pago'])
+                Bitacora.objects.create(
+                    residencial=factura.residencial,
+                    usuario=request.user,
+                    modulo='SAAS',
+                    accion=f"Marcó como PAGADA la factura SaaS #{factura.id} ({factura.concepto}) por ${factura.monto:,.2f}.",
+                    nivel='INFO'
+                )
+            messages.success(request, f"✅ Factura SaaS #{factura.id} marcada como PAGADA.")
+
+    if next_url == 'detalle_cliente':
+        return redirect('detalle_cliente', residencial_id=factura.residencial.id)
+    return redirect('facturacion_b2b')
+
+
+@user_passes_test(is_superadmin, login_url='/dashboard/')
+def anular_factura_saas(request, factura_id):
+    factura = get_object_or_404(FacturaSaaS, pk=factura_id)
+    next_url = request.POST.get('next') or 'facturacion_b2b'
+
+    if request.method == 'POST':
+        if factura.estado == 'PAGADA':
+            messages.error(request, "No se puede anular una factura SaaS que ya fue pagada.")
+        elif factura.estado == 'CANCELADA':
+            messages.info(request, "Esta factura ya se encontraba anulada.")
+        else:
+            with transaction.atomic():
+                factura.estado = 'CANCELADA'
+                factura.save(update_fields=['estado'])
+                Bitacora.objects.create(
+                    residencial=factura.residencial,
+                    usuario=request.user,
+                    modulo='SAAS',
+                    accion=f"Anuló la factura SaaS #{factura.id} ({factura.concepto}) por ${factura.monto:,.2f}.",
+                    nivel='WARNING'
+                )
+            messages.warning(request, f"🚫 Factura SaaS #{factura.id} anulada.")
+
+    if next_url == 'detalle_cliente':
+        return redirect('detalle_cliente', residencial_id=factura.residencial.id)
+    return redirect('facturacion_b2b')
 

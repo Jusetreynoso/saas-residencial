@@ -27,17 +27,23 @@ from .forms import (
     IngresoExtraForm,
     ProductoMarketplaceForm,
     EmpleadoForm,
-    PagoNominaForm
+    PagoNominaForm,
+    AumentoCuotaForm,
+    AmonestacionForm
 )
 
-from .models import Residencial, Reserva, Apartamento, Usuario, BloqueoFecha, Factura, LecturaGas, Gasto, Aviso, Incidencia, ReportePago, IngresoExtraordinario, Bitacora, ProductoMarketplace, CategoriaMarketplace, Empleado, PagoNomina, Categoria
+from .models import Residencial, Reserva, Apartamento, Usuario, BloqueoFecha, Factura, LecturaGas, Gasto, Aviso, Incidencia, ReportePago, IngresoExtraordinario, Bitacora, ProductoMarketplace, CategoriaMarketplace, Empleado, PagoNomina, Categoria, AumentoCuotaProgramado, DetalleAumentoCuota, FacturaSaaS, Amonestacion, GestionMora
 from django.db import transaction
 from django.db.models import Sum, Max, Count, Q, F, Case, When, Value
 from django.db.models.functions import TruncMonth, Coalesce
 from itertools import chain
 from operator import attrgetter
 
-from .services import procesar_pago_fifo
+from .services import (
+    procesar_pago_fifo, aplicar_aumentos_cuota_pendientes,
+    obtener_suspension_activa_apartamento, tiene_gestion_mora_activa,
+    aplicar_gestion_mora, revertir_gestion_mora
+)
 
 
 # ---------------------------------------------
@@ -83,16 +89,21 @@ def dashboard(request):
 
         if user.apartamento:
             context['mi_apartamento'] = user.apartamento
+            context['suspension_activa'] = obtener_suspension_activa_apartamento(user.apartamento)
         
         # Reservas PERSONALES (Lo que el usuario ve en "Mis Reservas")
         context['mis_reservas'] = Reserva.objects.filter(usuario=user).order_by('-fecha_solicitud')
 
-        # MÓDULO DE FINANZAS
-        mis_facturas = Factura.objects.filter(usuario=user).order_by('-fecha_emision')
+        # MÓDULO DE FINANZAS (incluye amonestaciones del apartamento)
+        filtro_facturas = Q(usuario=user)
+        if user.apartamento:
+            filtro_facturas = filtro_facturas | Q(tipo='AMONESTACION', usuario__apartamento=user.apartamento)
+
+        mis_facturas = Factura.objects.filter(filtro_facturas).distinct().order_by('-fecha_emision', '-id')
         context['mis_facturas'] = mis_facturas
         context['total_pendiente'] = Factura.objects.filter(
-            usuario=user, estado='PENDIENTE'
-        ).aggregate(
+            filtro_facturas, estado='PENDIENTE'
+        ).distinct().aggregate(
             suma=Coalesce(Sum(Coalesce('saldo_pendiente', 'monto')), Decimal('0.00'))
         )['suma']
 
@@ -113,6 +124,18 @@ def dashboard(request):
 # ---------------------------------------------
 @login_required
 def crear_reserva(request):
+    # =========================================================================
+    # VALIDACIÓN DE SUSPENSIÓN DE ÁREA SOCIAL (POR APARTAMENTO)
+    # =========================================================================
+    suspension_hoy = obtener_suspension_activa_apartamento(request.user.apartamento)
+    if suspension_hoy:
+        messages.error(
+            request,
+            f"⛔ Tu apartamento está suspendido para reservas de áreas sociales hasta el "
+            f"{suspension_hoy.fecha_fin_suspension.strftime('%d/%m/%Y')}."
+        )
+        return redirect('dashboard')
+
     # =========================================================================
     # INICIO NUEVA REGLA: BLOQUEO POR MOROSIDAD
     # =========================================================================
@@ -153,6 +176,17 @@ def crear_reserva(request):
             reserva = form.save(commit=False)
             reserva.usuario = request.user
             reserva.residencial = request.user.residencial
+
+            suspension_fecha = obtener_suspension_activa_apartamento(
+                request.user.apartamento, fecha=reserva.fecha_solicitud
+            )
+            if suspension_fecha:
+                messages.error(
+                    request,
+                    f"⛔ Tu apartamento tiene una suspensión de área social vigente para esa fecha "
+                    f"(hasta el {suspension_fecha.fecha_fin_suspension.strftime('%d/%m/%Y')})."
+                )
+                return redirect('dashboard')
             
             try:
                 reserva.full_clean() 
@@ -503,62 +537,75 @@ def generar_cuotas_masivas(request):
         return redirect('dashboard')
 
     residencial = request.user.residencial
-    mes_actual = timezone.now().month
-    anio_actual = timezone.now().year
+    hoy = timezone.now().date()
+    mes_actual = hoy.month
+    anio_actual = hoy.year
     
-    apartamentos = Apartamento.objects.filter(residencial=residencial, monto_cuota__gt=0)
-    
-    contador = 0
-    
-    for apto in apartamentos:
-        dueno = apto.habitantes.first()
+    with transaction.atomic():
+        aplicar_aumentos_cuota_pendientes(residencial, fecha_referencia=hoy, usuario_ejecutor=request.user)
+        apartamentos = Apartamento.objects.filter(residencial=residencial, monto_cuota__gt=0)
         
-        if dueno:
-            existe = Factura.objects.filter(
-                residencial=residencial,
-                usuario=dueno,
-                tipo='CUOTA',
-                fecha_emision__month=mes_actual,
-                fecha_emision__year=anio_actual
-            ).exists()
+        contador = 0
+        
+        for apto in apartamentos:
+            dueno = apto.habitantes.first()
             
-            if not existe:
-                # 1. Creamos la factura normalmente (PENDIENTE por defecto)
-                nueva_factura = Factura.objects.create(
+            if dueno:
+                existe = Factura.objects.filter(
                     residencial=residencial,
                     usuario=dueno,
                     tipo='CUOTA',
-                    concepto=f"Mantenimiento {timezone.now().strftime('%B %Y')}",
-                    monto=apto.monto_cuota,
-                    fecha_vencimiento=timezone.now().date() + timedelta(days=residencial.dias_gracia),
-                    estado='PENDIENTE',
-                    saldo_pendiente=apto.monto_cuota # Inicialmente debe todo
-                )
+                    fecha_emision__month=mes_actual,
+                    fecha_emision__year=anio_actual
+                ).exists()
                 
-                # 2. LÓGICA AUTOMÁTICA DE SALDO A FAVOR (CORREGIDA: SOLO MANTENIMIENTO)
-                if dueno.saldo_favor_mantenimiento > 0:
+                if not existe:
+                    # 1. Creamos la factura normalmente (PENDIENTE por defecto)
+                    nueva_factura = Factura.objects.create(
+                        residencial=residencial,
+                        usuario=dueno,
+                        tipo='CUOTA',
+                        concepto=f"Mantenimiento {timezone.now().strftime('%B %Y')}",
+                        monto=apto.monto_cuota,
+                        fecha_emision=hoy,
+                        fecha_vencimiento=hoy + timedelta(days=residencial.dias_gracia),
+                        estado='PENDIENTE',
+                        saldo_pendiente=apto.monto_cuota # Inicialmente debe todo
+                    )
                     
-                    # CASO A: El saldo cubre toda la factura
-                    if dueno.saldo_favor_mantenimiento >= nueva_factura.monto:
-                        dueno.saldo_favor_mantenimiento -= nueva_factura.monto
-                        nueva_factura.monto_pagado = nueva_factura.monto
-                        nueva_factura.saldo_pendiente = 0
-                        nueva_factura.estado = 'PAGADO'
-                        nueva_factura.fecha_pago = timezone.now().date()
+                    # 2. LÓGICA AUTOMÁTICA DE SALDO A FAVOR (CORREGIDA: SOLO MANTENIMIENTO)
+                    if dueno.saldo_favor_mantenimiento > 0:
                         
-                    # CASO B: El saldo es menor a la factura (Abono parcial)
-                    else:
-                        abono = dueno.saldo_favor_mantenimiento
-                        dueno.saldo_favor_mantenimiento = 0 # Se gastó todo su saldo de mantenimiento
-                        nueva_factura.monto_pagado = abono
-                        nueva_factura.saldo_pendiente = nueva_factura.monto - abono
-                        # Sigue en estado PENDIENTE, pero con menos deuda
-                    
-                    # Guardamos los cambios
-                    dueno.save()
-                    nueva_factura.save()
+                        # CASO A: El saldo cubre toda la factura
+                        if dueno.saldo_favor_mantenimiento >= nueva_factura.monto:
+                            dueno.saldo_favor_mantenimiento -= nueva_factura.monto
+                            nueva_factura.monto_pagado = nueva_factura.monto
+                            nueva_factura.saldo_pendiente = 0
+                            nueva_factura.estado = 'PAGADO'
+                            nueva_factura.fecha_pago = hoy
+                            
+                        # CASO B: El saldo es menor a la factura (Abono parcial)
+                        else:
+                            abono = dueno.saldo_favor_mantenimiento
+                            dueno.saldo_favor_mantenimiento = 0 # Se gastó todo su saldo de mantenimiento
+                            nueva_factura.monto_pagado = abono
+                            nueva_factura.saldo_pendiente = nueva_factura.monto - abono
+                            # Sigue en estado PENDIENTE, pero con menos deuda
+                        
+                        # Guardamos los cambios
+                        dueno.save()
+                        nueva_factura.save()
 
-                contador += 1
+                    contador += 1
+
+        if contador > 0:
+            Bitacora.objects.create(
+                residencial=residencial,
+                usuario=request.user,
+                modulo='FINANZAS',
+                accion=f"Generó manualmente {contador} cuotas de mantenimiento del mes.",
+                nivel='INFO'
+            )
     
     if contador > 0:
         messages.success(request, f"✅ Se generaron {contador} facturas (aplicando saldos de mantenimiento automáticamente).")
@@ -630,6 +677,10 @@ def anular_pago(request, factura_id):
 
 @login_required
 def registrar_pago(request, factura_id):
+    if request.user.rol not in ['ADMIN_RESIDENCIAL', 'SUPERADMIN'] or not request.user.residencial:
+        messages.error(request, "Acceso denegado.")
+        return redirect('dashboard')
+
     factura = get_object_or_404(Factura, pk=factura_id, residencial=request.user.residencial)
     
     if request.method == 'POST':
@@ -1125,6 +1176,9 @@ def aplicar_moras(request):
     total_vencidas = facturas_pendientes.count()
 
     for factura in facturas_pendientes:
+        if tiene_gestion_mora_activa(factura.usuario.apartamento, factura.fecha_emision):
+            continue
+
         aplicar = False
         
         # CASO A: Es la primera vez que se le aplica mora
@@ -1149,6 +1203,7 @@ def aplicar_moras(request):
             
             factura.monto += recargo
             factura.saldo_pendiente = saldo + recargo
+            factura.mora_acumulada = (factura.mora_acumulada or Decimal('0.00')) + recargo
             texto_mora = f" (+{porcentaje}% Mora)"
             concepto_base = (factura.concepto or "")[:75]
             if texto_mora not in (factura.concepto or ""):
@@ -1357,6 +1412,10 @@ def balance_residencial(request):
 
 @login_required
 def registrar_ingreso_extraordinario(request):
+    if request.user.rol not in ['ADMIN_RESIDENCIAL', 'SUPERADMIN'] or not request.user.residencial:
+        messages.error(request, "Acceso denegado.")
+        return redirect('dashboard')
+
     if request.method == 'POST':
         form = IngresoExtraForm(request.user, request.POST)
         if form.is_valid():
@@ -1364,6 +1423,13 @@ def registrar_ingreso_extraordinario(request):
             # ELIMINAMOS LA LÍNEA: ingreso.residencial = ... (NO EXISTE)
             # El residencial se deduce automáticamente del Apartamento seleccionado
             ingreso.save()
+            Bitacora.objects.create(
+                residencial=request.user.residencial,
+                usuario=request.user,
+                modulo='FINANZAS',
+                accion=f"Registró ingreso extraordinario de ${ingreso.monto:,.2f} (Apto {ingreso.Apartamento.numero}): {ingreso.concepto_detalle}.",
+                nivel='INFO'
+            )
             messages.success(request, "¡Ingreso extraordinario registrado con éxito!")
             return redirect('dashboard')
     else:
@@ -2230,3 +2296,563 @@ def toggle_categoria(request, categoria_id):
     )
     
     return redirect('configurar_categorias')
+
+
+# =========================================================
+# PROGRAMACIÓN DE AUMENTOS DE CUOTA DE MANTENIMIENTO
+# =========================================================
+
+def _sincronizar_detalles_aumento(aumento, apartamentos_seleccionados):
+    """Crea o reemplaza los detalles preliminares de un aumento PROGRAMADO."""
+    if aumento.alcance == 'TODOS':
+        aptos = Apartamento.objects.filter(residencial=aumento.residencial).order_by('numero')
+    else:
+        aptos = apartamentos_seleccionados.filter(residencial=aumento.residencial).order_by('numero')
+
+    aumento.detalles.all().delete()
+    detalles = []
+    for apto in aptos:
+        detalles.append(DetalleAumentoCuota(
+            aumento=aumento,
+            apartamento=apto,
+            cuota_anterior=apto.monto_cuota,
+            cuota_nueva=aumento.calcular_nueva_cuota(apto.monto_cuota),
+            estado='PROGRAMADO'
+        ))
+    if detalles:
+        DetalleAumentoCuota.objects.bulk_create(detalles)
+    return len(detalles)
+
+
+@login_required
+def programar_aumento_cuota(request):
+    if request.user.rol not in ['ADMIN_RESIDENCIAL', 'SUPERADMIN'] or not request.user.residencial:
+        messages.error(request, "Acceso denegado.")
+        return redirect('dashboard')
+
+    residencial = request.user.residencial
+
+    if request.method == 'POST':
+        form = AumentoCuotaForm(request.user, request.POST)
+        if form.is_valid():
+            with transaction.atomic():
+                aumento = form.save(commit=False)
+                aumento.residencial = residencial
+                aumento.programado_por = request.user
+                aumento.estado = 'PROGRAMADO'
+                aumento.save()
+
+                aptos_sel = form.cleaned_data.get('apartamentos')
+                total_aptos = _sincronizar_detalles_aumento(aumento, aptos_sel)
+
+                Bitacora.objects.create(
+                    residencial=residencial,
+                    usuario=request.user,
+                    modulo='FINANZAS',
+                    accion=(
+                        f"Programó aumento de cuota #{aumento.id} para {aumento.mes_vigencia.strftime('%Y-%m')} "
+                        f"({aumento.get_alcance_display()}, {aumento.get_tipo_aumento_display()}: {aumento.valor}, "
+                        f"{total_aptos} apartamentos)."
+                    ),
+                    nivel='INFO'
+                )
+            messages.success(
+                request,
+                f"✅ Aumento programado para {aumento.mes_vigencia.strftime('%m/%Y')} ({total_aptos} apartamentos). "
+                f"Las cuotas actuales no cambiarán hasta ese mes."
+            )
+            return redirect('programar_aumento_cuota')
+    else:
+        form = AumentoCuotaForm(request.user)
+
+    aumentos = AumentoCuotaProgramado.objects.filter(
+        residencial=residencial
+    ).select_related('programado_por').prefetch_related('detalles__apartamento').order_by('-fecha_programacion')
+
+    return render(request, 'core/programar_aumento_cuota.html', {
+        'form': form,
+        'aumentos': aumentos,
+        'editando': None,
+    })
+
+
+@login_required
+def editar_aumento_cuota(request, aumento_id):
+    if request.user.rol not in ['ADMIN_RESIDENCIAL', 'SUPERADMIN'] or not request.user.residencial:
+        messages.error(request, "Acceso denegado.")
+        return redirect('dashboard')
+
+    residencial = request.user.residencial
+    aumento = get_object_or_404(AumentoCuotaProgramado, pk=aumento_id, residencial=residencial)
+
+    if aumento.estado != 'PROGRAMADO':
+        messages.error(request, "Solo se pueden editar aumentos en estado PROGRAMADO.")
+        return redirect('programar_aumento_cuota')
+
+    if request.method == 'POST':
+        form = AumentoCuotaForm(request.user, request.POST, instance=aumento)
+        if form.is_valid():
+            with transaction.atomic():
+                aumento = form.save()
+                aptos_sel = form.cleaned_data.get('apartamentos')
+                total_aptos = _sincronizar_detalles_aumento(aumento, aptos_sel)
+
+                Bitacora.objects.create(
+                    residencial=residencial,
+                    usuario=request.user,
+                    modulo='FINANZAS',
+                    accion=(
+                        f"Editó aumento programado #{aumento.id} para {aumento.mes_vigencia.strftime('%Y-%m')} "
+                        f"({aumento.get_alcance_display()}, {aumento.get_tipo_aumento_display()}: {aumento.valor}, "
+                        f"{total_aptos} apartamentos)."
+                    ),
+                    nivel='WARNING'
+                )
+            messages.success(request, f"✏️ Aumento programado #{aumento.id} actualizado correctamente.")
+            return redirect('programar_aumento_cuota')
+    else:
+        aptos_iniciales = Apartamento.objects.filter(
+            id__in=aumento.detalles.values_list('apartamento_id', flat=True)
+        )
+        form = AumentoCuotaForm(request.user, instance=aumento, initial={'apartamentos': aptos_iniciales})
+
+    aumentos = AumentoCuotaProgramado.objects.filter(
+        residencial=residencial
+    ).select_related('programado_por').prefetch_related('detalles__apartamento').order_by('-fecha_programacion')
+
+    return render(request, 'core/programar_aumento_cuota.html', {
+        'form': form,
+        'aumentos': aumentos,
+        'editando': aumento,
+    })
+
+
+@login_required
+def cancelar_aumento_cuota(request, aumento_id):
+    if request.user.rol not in ['ADMIN_RESIDENCIAL', 'SUPERADMIN'] or not request.user.residencial:
+        messages.error(request, "Acceso denegado.")
+        return redirect('dashboard')
+
+    residencial = request.user.residencial
+    aumento = get_object_or_404(AumentoCuotaProgramado, pk=aumento_id, residencial=residencial)
+
+    if request.method == 'POST':
+        if aumento.estado != 'PROGRAMADO':
+            messages.error(request, "Solo se pueden cancelar aumentos en estado PROGRAMADO.")
+            return redirect('programar_aumento_cuota')
+
+        with transaction.atomic():
+            aumento.estado = 'CANCELADO'
+            aumento.save(update_fields=['estado'])
+            aumento.detalles.filter(estado='PROGRAMADO').update(estado='CANCELADO')
+
+            Bitacora.objects.create(
+                residencial=residencial,
+                usuario=request.user,
+                modulo='FINANZAS',
+                accion=f"Canceló el aumento de cuota programado #{aumento.id} (vigencia {aumento.mes_vigencia.strftime('%Y-%m')}).",
+                nivel='WARNING'
+            )
+        messages.warning(request, f"🚫 Aumento programado #{aumento.id} cancelado.")
+
+    return redirect('programar_aumento_cuota')
+
+
+@login_required
+def mis_facturas_saas(request):
+    if request.user.rol not in ['ADMIN_RESIDENCIAL', 'SUPERADMIN'] or not request.user.residencial:
+        messages.error(request, "Acceso denegado.")
+        return redirect('dashboard')
+
+    residencial = request.user.residencial
+    facturas = FacturaSaaS.objects.filter(
+        residencial=residencial
+    ).order_by('-fecha_emision', '-id')
+    suscripcion = getattr(residencial, 'suscripcion', None)
+
+    return render(request, 'core/mis_facturas_saas.html', {
+        'residencial': residencial,
+        'suscripcion': suscripcion,
+        'facturas': facturas,
+    })
+
+
+# =========================================================
+# MÓDULO DE AMONESTACIONES A APARTAMENTOS
+# =========================================================
+
+@login_required
+def gestionar_amonestaciones(request):
+    if request.user.rol not in ['ADMIN_RESIDENCIAL', 'SUPERADMIN'] or not request.user.residencial:
+        messages.error(request, "Acceso denegado.")
+        return redirect('dashboard')
+
+    residencial = request.user.residencial
+
+    if request.method == 'POST':
+        form = AmonestacionForm(request.user, request.POST)
+        if form.is_valid():
+            with transaction.atomic():
+                amonestacion = form.save(commit=False)
+                amonestacion.residencial = residencial
+                amonestacion.creado_por = request.user
+                amonestacion.estado = 'ACTIVA'
+
+                if amonestacion.tipo in ['MONETARIA', 'AMBAS']:
+                    titular = amonestacion.apartamento.habitantes.first()
+                    factura = Factura.objects.create(
+                        residencial=residencial,
+                        usuario=titular,
+                        tipo='AMONESTACION',
+                        concepto=f"Amonestación: {amonestacion.motivo[:180]}",
+                        monto=amonestacion.monto,
+                        fecha_emision=amonestacion.fecha,
+                        fecha_vencimiento=amonestacion.fecha,
+                        estado='PENDIENTE',
+                        saldo_pendiente=amonestacion.monto
+                    )
+                    amonestacion.factura_generada = factura
+
+                amonestacion.save()
+
+                Bitacora.objects.create(
+                    residencial=residencial,
+                    usuario=request.user,
+                    modulo='FINANZAS/AMONESTACIONES',
+                    accion=(
+                        f"Registró amonestación #{amonestacion.id} ({amonestacion.get_tipo_display()}) "
+                        f"al Apto {amonestacion.apartamento.numero}: {amonestacion.motivo[:100]}"
+                    ),
+                    nivel='WARNING'
+                )
+
+            messages.success(
+                request,
+                f"✅ Amonestación registrada para el Apto {amonestacion.apartamento.numero}."
+            )
+
+            if amonestacion.tipo in ['SUSPENSION', 'AMBAS']:
+                reservas_conflicto = Reserva.objects.filter(
+                    residencial=residencial,
+                    usuario__apartamento=amonestacion.apartamento,
+                    estado='APROBADA',
+                    fecha_solicitud__range=(
+                        amonestacion.fecha_inicio_suspension,
+                        amonestacion.fecha_fin_suspension
+                    )
+                ).select_related('area_social').order_by('fecha_solicitud')
+
+                if reservas_conflicto.exists():
+                    detalle_res = ", ".join(
+                        f"{r.area_social.nombre} ({r.fecha_solicitud.strftime('%d/%m/%Y')})"
+                        for r in reservas_conflicto
+                    )
+                    messages.warning(
+                        request,
+                        f"⚠️ Atención: El Apto {amonestacion.apartamento.numero} ya tiene {reservas_conflicto.count()} "
+                        f"reserva(s) APROBADA(S) en ese período: {detalle_res}. Decide si deseas cancelarlas desde el Dashboard o el detalle."
+                    )
+
+            return redirect('gestionar_amonestaciones')
+    else:
+        form = AmonestacionForm(request.user)
+
+    amonestaciones = Amonestacion.objects.filter(
+        residencial=residencial
+    ).select_related(
+        'apartamento', 'factura_generada', 'creado_por', 'anulado_por'
+    ).order_by('-fecha_creacion')
+
+    for aum in amonestaciones:
+        if aum.estado == 'ACTIVA' and aum.tipo in ['SUSPENSION', 'AMBAS'] and aum.fecha_inicio_suspension and aum.fecha_fin_suspension:
+            aum.reservas_conflicto = Reserva.objects.filter(
+                residencial=residencial,
+                usuario__apartamento=aum.apartamento,
+                estado='APROBADA',
+                fecha_solicitud__range=(aum.fecha_inicio_suspension, aum.fecha_fin_suspension)
+            ).select_related('area_social').order_by('fecha_solicitud')
+        else:
+            aum.reservas_conflicto = []
+
+    return render(request, 'core/gestionar_amonestaciones.html', {
+        'form': form,
+        'amonestaciones': amonestaciones,
+    })
+
+
+@login_required
+def anular_amonestacion(request, amonestacion_id):
+    if request.user.rol not in ['ADMIN_RESIDENCIAL', 'SUPERADMIN'] or not request.user.residencial:
+        messages.error(request, "Acceso denegado.")
+        return redirect('dashboard')
+
+    residencial = request.user.residencial
+    amonestacion = get_object_or_404(Amonestacion, pk=amonestacion_id, residencial=residencial)
+
+    if request.method == 'POST':
+        if amonestacion.estado != 'ACTIVA':
+            messages.error(request, "Esta amonestación ya fue anulada.")
+            return redirect('gestionar_amonestaciones')
+
+        motivo_anulacion = (request.POST.get('motivo_anulacion') or '').strip()
+        if not motivo_anulacion:
+            messages.error(request, "Debes indicar un motivo para anular la amonestación.")
+            return redirect('gestionar_amonestaciones')
+
+        with transaction.atomic():
+            factura = amonestacion.factura_generada
+            if factura:
+                if factura.estado == 'PENDIENTE' and (factura.monto_pagado or Decimal('0.00')) == Decimal('0.00'):
+                    amonestacion.factura_generada = None
+                    factura.delete()
+                else:
+                    messages.warning(
+                        request,
+                        "ℹ️ La amonestación fue anulada, pero su cargo asociado ya tenía pagos/abonos y se mantuvo en historial contable."
+                    )
+
+            amonestacion.estado = 'ANULADA'
+            amonestacion.anulado_por = request.user
+            amonestacion.fecha_anulacion = timezone.now()
+            amonestacion.motivo_anulacion = motivo_anulacion
+            amonestacion.save()
+
+            Bitacora.objects.create(
+                residencial=residencial,
+                usuario=request.user,
+                modulo='FINANZAS/AMONESTACIONES',
+                accion=(
+                    f"Anuló amonestación #{amonestacion.id} del Apto {amonestacion.apartamento.numero}. "
+                    f"Motivo: {motivo_anulacion}"
+                ),
+                nivel='WARNING'
+            )
+
+        messages.success(request, f"🚫 Amonestación #{amonestacion.id} anulada correctamente.")
+
+    return redirect('gestionar_amonestaciones')
+
+
+# =========================================================
+# RECORDATORIOS DE PAGO DE MANTENIMIENTO (WHATSAPP / COPIAR)
+# =========================================================
+
+MENSAJE_RECORDATORIO_DEFAULT = (
+    "Estimado propietario del apartamento {apartamento}: le recordamos que tiene un saldo "
+    "pendiente de mantenimiento de RD${monto}. Si ya realizó el pago, favor de reportarlo. Gracias."
+)
+
+
+@login_required
+def recordatorios_pago(request):
+    if request.user.rol not in ['ADMIN_RESIDENCIAL', 'SUPERADMIN'] or not request.user.residencial:
+        messages.error(request, "Acceso denegado.")
+        return redirect('dashboard')
+
+    import re
+    from urllib.parse import quote
+
+    residencial = request.user.residencial
+    apartamentos = Apartamento.objects.filter(residencial=residencial).order_by('numero')
+
+    deudores = []
+    for apto in apartamentos:
+        deuda_mant = Factura.objects.filter(
+            residencial=residencial,
+            usuario__apartamento=apto,
+            tipo='CUOTA',
+            estado__in=['PENDIENTE', 'PARCIAL', 'VENCIDO']
+        ).aggregate(
+            suma=Coalesce(Sum(Coalesce('saldo_pendiente', 'monto')), Decimal('0.00'))
+        )['suma']
+
+        if deuda_mant > 0:
+            contacto = apto.habitantes.exclude(telefono__isnull=True).exclude(telefono='').first()
+            telefono_raw = contacto.telefono if contacto else ''
+            telefono_limpio = re.sub(r'\D', '', telefono_raw)
+            deudores.append({
+                'apartamento': apto,
+                'monto': deuda_mant,
+                'monto_str': f"{deuda_mant:,.2f}",
+                'telefono': telefono_raw,
+                'telefono_wa': telefono_limpio,
+            })
+
+    plantilla = MENSAJE_RECORDATORIO_DEFAULT
+    seleccionados_ids = [str(d['apartamento'].id) for d in deudores]
+
+    if request.method == 'POST':
+        plantilla_post = (request.POST.get('plantilla_mensaje') or '').strip()
+        if plantilla_post:
+            plantilla = plantilla_post
+        seleccionados_post = request.POST.getlist('apartamentos')
+        if seleccionados_post:
+            seleccionados_ids = seleccionados_post
+
+    recordatorios = []
+    for d in deudores:
+        if str(d['apartamento'].id) not in seleccionados_ids:
+            continue
+        try:
+            texto = plantilla.format(apartamento=d['apartamento'].numero, monto=d['monto_str'])
+        except (KeyError, ValueError, IndexError):
+            texto = (
+                plantilla
+                .replace('{apartamento}', str(d['apartamento'].numero))
+                .replace('{monto}', d['monto_str'])
+            )
+
+        wa_base = f"https://wa.me/{d['telefono_wa']}" if d['telefono_wa'] else "https://wa.me/"
+        wa_url = f"{wa_base}?text={quote(texto)}"
+        recordatorios.append({
+            **d,
+            'mensaje': texto,
+            'wa_url': wa_url,
+        })
+
+    if request.method == 'POST' and recordatorios:
+        Bitacora.objects.create(
+            residencial=residencial,
+            usuario=request.user,
+            modulo='FINANZAS',
+            accion=f"Generó {len(recordatorios)} recordatorio(s) de pago de mantenimiento.",
+            nivel='INFO'
+        )
+
+    return render(request, 'core/recordatorios_pago.html', {
+        'deudores': deudores,
+        'recordatorios': recordatorios,
+        'plantilla_mensaje': plantilla,
+        'seleccionados_ids': seleccionados_ids,
+    })
+
+
+# =========================================================
+# CONDONACIÓN Y AJUSTE DE MORAS (SUPERADMIN y ADMIN_RESIDENCIAL)
+# =========================================================
+
+@login_required
+def gestionar_moras(request):
+    es_super = request.user.is_superuser or request.user.rol == 'SUPERADMIN'
+    es_admin_res = (request.user.rol == 'ADMIN_RESIDENCIAL' and request.user.residencial is not None)
+
+    if not (es_super or es_admin_res):
+        messages.error(request, "Acceso denegado.")
+        return redirect('dashboard')
+
+    from decimal import InvalidOperation
+
+    residenciales_disponibles = Residencial.objects.all().order_by('nombre') if es_super else None
+
+    if es_super:
+        res_id = request.POST.get('residencial_id') or request.GET.get('residencial_id')
+        if res_id:
+            residencial = get_object_or_404(Residencial, pk=res_id)
+        else:
+            residencial = request.user.residencial or Residencial.objects.first()
+    else:
+        residencial = request.user.residencial
+
+    if not residencial:
+        messages.warning(request, "No hay residenciales registrados.")
+        return redirect('dashboard')
+
+    if request.method == 'POST':
+        tipo = request.POST.get('tipo')
+        alcance = request.POST.get('alcance', 'APARTAMENTO')
+        mes_raw = (request.POST.get('mes') or '').strip()
+        motivo = (request.POST.get('motivo') or '').strip()
+        monto_nuevo_raw = (request.POST.get('monto_nuevo') or '').strip()
+        apto_id = request.POST.get('apartamento_id')
+
+        try:
+            mes = datetime.strptime(mes_raw, '%Y-%m').date().replace(day=1)
+        except ValueError:
+            messages.error(request, "Mes inválido. Selecciona un mes válido (YYYY-MM).")
+            return redirect(f"{request.path}?residencial_id={residencial.id}" if es_super else request.path)
+
+        if tipo == 'AJUSTE' or alcance == 'APARTAMENTO':
+            apto = get_object_or_404(Apartamento, pk=apto_id, residencial=residencial)
+            apartamentos = [apto]
+        else:
+            apartamentos = list(Apartamento.objects.filter(residencial=residencial).order_by('numero'))
+
+        monto_nuevo = None
+        if tipo == 'AJUSTE':
+            try:
+                monto_nuevo = Decimal(monto_nuevo_raw)
+            except (InvalidOperation, TypeError):
+                messages.error(request, "Monto de mora inválido.")
+                return redirect(f"{request.path}?residencial_id={residencial.id}" if es_super else request.path)
+
+        try:
+            creadas = aplicar_gestion_mora(
+                residencial=residencial,
+                apartamentos=apartamentos,
+                mes=mes,
+                tipo=tipo,
+                motivo=motivo,
+                usuario=request.user,
+                monto_nuevo=monto_nuevo
+            )
+            if creadas:
+                messages.success(
+                    request,
+                    f"✅ Se aplicó {creadas[0].get_tipo_display()} de mora para {len(creadas)} apartamento(s) en {mes.strftime('%m/%Y')}."
+                )
+            else:
+                messages.info(request, "ℹ️ No se realizaron cambios (los apartamentos seleccionados ya tenían gestión activa para ese mes).")
+        except ValueError as exc:
+            messages.error(request, str(exc))
+
+        return redirect(f"{request.path}?residencial_id={residencial.id}" if es_super else request.path)
+
+    apartamentos_res = Apartamento.objects.filter(residencial=residencial).order_by('numero')
+    facturas_con_mora = Factura.objects.filter(
+        residencial=residencial,
+        tipo='CUOTA',
+        mora_acumulada__gt=0
+    ).select_related('usuario__apartamento').order_by('-fecha_emision', 'usuario__apartamento__numero')[:50]
+
+    historial = GestionMora.objects.filter(
+        residencial=residencial
+    ).select_related(
+        'apartamento', 'factura', 'realizado_por', 'revertido_por'
+    ).order_by('-fecha_creacion')
+
+    return render(request, 'core/gestionar_moras.html', {
+        'es_super': es_super,
+        'residenciales_disponibles': residenciales_disponibles,
+        'residencial_actual': residencial,
+        'apartamentos': apartamentos_res,
+        'facturas_con_mora': facturas_con_mora,
+        'historial': historial,
+        'mes_default': timezone.now().date().strftime('%Y-%m'),
+    })
+
+
+@login_required
+def revertir_gestion_mora_view(request, gestion_id):
+    es_super = request.user.is_superuser or request.user.rol == 'SUPERADMIN'
+    es_admin_res = (request.user.rol == 'ADMIN_RESIDENCIAL' and request.user.residencial is not None)
+
+    if not (es_super or es_admin_res):
+        messages.error(request, "Acceso denegado.")
+        return redirect('dashboard')
+
+    if es_super:
+        gestion = get_object_or_404(GestionMora, pk=gestion_id)
+    else:
+        gestion = get_object_or_404(GestionMora, pk=gestion_id, residencial=request.user.residencial)
+
+    if request.method == 'POST':
+        motivo_reversion = (request.POST.get('motivo_reversion') or '').strip()
+        try:
+            revertir_gestion_mora(gestion, request.user, motivo_reversion)
+            messages.warning(request, f"↩️ Gestión de mora #{gestion.id} revertida correctamente.")
+        except ValueError as exc:
+            messages.error(request, str(exc))
+
+    if es_super:
+        return redirect(f"/finanzas/moras/gestion/?residencial_id={gestion.residencial_id}")
+    return redirect('gestionar_moras')
