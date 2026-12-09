@@ -377,26 +377,73 @@ class ProductoMarketplaceForm(forms.ModelForm):
 class EmpleadoForm(forms.ModelForm):
     class Meta:
         model = Empleado
-        fields = ['nombre_completo', 'cedula', 'cargo', 'salario_base', 'fecha_contratacion', 'activo']
+        fields = [
+            'nombre_completo', 'cedula', 'cargo', 'salario_base', 'fecha_contratacion',
+            'tipo_contrato', 'fecha_inicio_contrato', 'fecha_fin_contrato', 'pago_unico', 'activo'
+        ]
         widgets = {
             'nombre_completo': forms.TextInput(attrs={'class': 'form-control'}),
             'cedula': forms.TextInput(attrs={'class': 'form-control'}),
             'cargo': forms.Select(attrs={'class': 'form-select'}),
-            'salario_base': forms.NumberInput(attrs={'class': 'form-control', 'step': '0.01'}),
+            'salario_base': forms.NumberInput(attrs={'class': 'form-control', 'step': '0.01', 'min': '0.01'}),
             'fecha_contratacion': forms.DateInput(attrs={'class': 'form-control', 'type': 'date'}),
+            'tipo_contrato': forms.Select(attrs={'class': 'form-select', 'id': 'id_tipo_contrato'}),
+            'fecha_inicio_contrato': forms.DateInput(attrs={'class': 'form-control', 'type': 'date'}),
+            'fecha_fin_contrato': forms.DateInput(attrs={'class': 'form-control', 'type': 'date'}),
+            'pago_unico': forms.CheckboxInput(attrs={'class': 'form-check-input', 'id': 'id_pago_unico'}),
             'activo': forms.CheckboxInput(attrs={'class': 'form-check-input'})
         }
 
+    def clean_salario_base(self):
+        salario = self.cleaned_data.get('salario_base')
+        if salario is None or salario <= 0:
+            raise ValidationError("El salario base debe ser mayor a 0.")
+        return salario
+
+    def clean(self):
+        cleaned_data = super().clean()
+        tipo = cleaned_data.get('tipo_contrato')
+        inicio = cleaned_data.get('fecha_inicio_contrato')
+        fin = cleaned_data.get('fecha_fin_contrato')
+        pago_unico = cleaned_data.get('pago_unico')
+
+        if tipo == 'TEMPORAL':
+            if not inicio:
+                self.add_error('fecha_inicio_contrato', "Indica la fecha de inicio para el contrato temporal.")
+            if not pago_unico and not fin:
+                self.add_error('fecha_fin_contrato', "Indica fecha de fin o marca 'Pago único por servicio'.")
+            if inicio and fin and fin < inicio:
+                self.add_error('fecha_fin_contrato', "La fecha de fin no puede ser anterior a la fecha de inicio.")
+        else:
+            cleaned_data['fecha_inicio_contrato'] = None
+            cleaned_data['fecha_fin_contrato'] = None
+            cleaned_data['pago_unico'] = False
+
+        return cleaned_data
+
 class PagoNominaForm(forms.ModelForm):
+    monto_extra = forms.DecimalField(
+        max_digits=10, decimal_places=2, required=False, initial=0,
+        widget=forms.NumberInput(attrs={'class': 'form-control', 'step': '0.01', 'min': '0'})
+    )
+
     class Meta:
         model = PagoNomina
         fields = ['tipo_pago', 'periodo', 'monto_extra', 'concepto_extra']
         widgets = {
             'tipo_pago': forms.Select(attrs={'class': 'form-select', 'id': 'id_tipo_pago'}),
             'periodo': forms.TextInput(attrs={'class': 'form-control', 'placeholder': 'Ej: Mayo 2026'}),
-            'monto_extra': forms.NumberInput(attrs={'class': 'form-control', 'step': '0.01'}),
             'concepto_extra': forms.TextInput(attrs={'class': 'form-control', 'placeholder': 'Ej: Bono por limpieza'}),
         }
+
+    def clean_monto_extra(self):
+        from decimal import Decimal
+        val = self.cleaned_data.get('monto_extra')
+        if val is None:
+            return Decimal('0.00')
+        if val < 0:
+            raise ValidationError("El monto extra no puede ser negativo.")
+        return val
 
 # ---------------------------------------------------------
 # MÓDULO DE SEGURIDAD Y VISITAS

@@ -2100,22 +2100,36 @@ def producto_republicar(request, producto_id):
 # MÓDULO DE RECURSOS HUMANOS Y NÓMINA
 # ---------------------------------------------------------
 
+def _es_admin_residencial_rrhh(user):
+    return user.rol == 'ADMIN_RESIDENCIAL' and user.residencial is not None
+
+
 @login_required
 def directorio_personal(request):
-    if request.user.rol not in ['ADMIN_RESIDENCIAL', 'SUPERADMIN']:
+    if not _es_admin_residencial_rrhh(request.user):
         messages.error(request, "Acceso denegado.")
         return redirect('dashboard')
         
-    empleados = Empleado.objects.filter(residencial=request.user.residencial)
+    residencial = request.user.residencial
+    empleados = Empleado.objects.filter(residencial=residencial).prefetch_related('pagos').order_by('-activo', 'nombre_completo')
     
     if request.method == 'POST':
         form = EmpleadoForm(request.POST)
         if form.is_valid():
             empleado = form.save(commit=False)
-            empleado.residencial = request.user.residencial
+            empleado.residencial = residencial
             empleado.save()
+            Bitacora.objects.create(
+                residencial=residencial,
+                usuario=request.user,
+                modulo='RRHH',
+                accion=f"Registró al empleado {empleado.nombre_completo} ({empleado.get_tipo_contrato_display()}, {empleado.get_cargo_display()}).",
+                nivel='INFO'
+            )
             messages.success(request, "Empleado registrado correctamente.")
             return redirect('directorio_personal')
+        else:
+            messages.error(request, "Por favor corrige los errores al registrar el empleado.")
     else:
         form = EmpleadoForm()
         
@@ -2126,11 +2140,19 @@ def directorio_personal(request):
 
 @login_required
 def procesar_pago_empleado(request, empleado_id):
-    if request.user.rol not in ['ADMIN_RESIDENCIAL', 'SUPERADMIN']:
+    if not _es_admin_residencial_rrhh(request.user):
         messages.error(request, "Acceso denegado.")
         return redirect('dashboard')
         
-    empleado = get_object_or_404(Empleado, pk=empleado_id, residencial=request.user.residencial)
+    residencial = request.user.residencial
+    empleado = get_object_or_404(Empleado, pk=empleado_id, residencial=residencial)
+
+    if not empleado.esta_disponible_para_pago():
+        messages.error(
+            request,
+            f"No se puede procesar pago a {empleado.nombre_completo}: está inactivo o su contrato temporal venció."
+        )
+        return redirect('directorio_personal')
     
     # Pre-cargar el formulario con el periodo actual
     import locale
@@ -2149,19 +2171,20 @@ def procesar_pago_empleado(request, empleado_id):
             
             # CÁLCULO QUINCENAL (50%)
             if pago.tipo_pago == 'QUINCENAL':
-                pago.salario_base_pagado = empleado.salario_base / Decimal('2.00')
+                pago.salario_base_pagado = (empleado.salario_base / Decimal('2.00')).quantize(Decimal('0.01'))
             else:
                 pago.salario_base_pagado = empleado.salario_base
                 
+            pago.monto_extra = pago.monto_extra or Decimal('0.00')
             pago.monto_total = pago.salario_base_pagado + pago.monto_extra
             
             try:
                 # LA REGLA DE ORO: Doble Asiento Automático usando Transacción
                 with transaction.atomic():
                     # 1. Crear el Gasto
-                    desc_extra = f" + {pago.concepto_extra}" if pago.monto_extra > 0 else ""
+                    desc_extra = f" + {pago.concepto_extra}" if pago.monto_extra > 0 and pago.concepto_extra else ""
                     gasto_nomina = Gasto.objects.create(
-                        residencial=request.user.residencial,
+                        residencial=residencial,
                         descripcion=f"Pago de nómina ({pago.get_tipo_pago_display()}): {empleado.nombre_completo} - {pago.periodo}{desc_extra}",
                         monto=pago.monto_total,
                         fecha_gasto=timezone.now().date(),
@@ -2171,14 +2194,28 @@ def procesar_pago_empleado(request, empleado_id):
                     # 2. Vincular y Guardar el Pago
                     pago.gasto_asociado = gasto_nomina
                     pago.save()
+
+                    Bitacora.objects.create(
+                        residencial=residencial,
+                        usuario=request.user,
+                        modulo='RRHH/NOMINA',
+                        accion=(
+                            f"Procesó pago #{pago.id} ({pago.get_tipo_pago_display()}) a {empleado.nombre_completo} "
+                            f"por ${pago.monto_total:,.2f} (Período: {pago.periodo})."
+                        ),
+                        nivel='INFO'
+                    )
                     
-                messages.success(request, f"Pago de nómina para {empleado.nombre_completo} procesado y contabilizado exitosamente.")
-                return redirect('directorio_personal')
+                messages.success(request, f"Pago de nómina #{pago.id} para {empleado.nombre_completo} procesado y contabilizado.")
+                return redirect('comprobante_nomina', pago_id=pago.id)
                 
             except Exception as e:
                 messages.error(request, f"Error al procesar el pago: {str(e)}")
+        else:
+            messages.error(request, "Por favor corrige los errores del formulario de pago.")
     else:
-        form = PagoNominaForm(initial={'periodo': mes_actual})
+        default_tipo = 'SERVICIO_UNICO' if (empleado.tipo_contrato == 'TEMPORAL' and empleado.pago_unico) else 'MENSUAL'
+        form = PagoNominaForm(initial={'periodo': mes_actual, 'tipo_pago': default_tipo})
         
     return render(request, 'core/rrhh/pago_nomina_form.html', {
         'form': form,
@@ -2187,7 +2224,7 @@ def procesar_pago_empleado(request, empleado_id):
 
 @login_required
 def comprobante_nomina(request, pago_id):
-    if request.user.rol not in ['ADMIN_RESIDENCIAL', 'SUPERADMIN']:
+    if not _es_admin_residencial_rrhh(request.user):
         messages.error(request, "Acceso denegado.")
         return redirect('dashboard')
         
@@ -2196,6 +2233,149 @@ def comprobante_nomina(request, pago_id):
     return render(request, 'core/rrhh/comprobante_nomina.html', {
         'pago': pago,
         'residencial': request.user.residencial
+    })
+
+
+@login_required
+def editar_empleado(request, empleado_id):
+    if not _es_admin_residencial_rrhh(request.user):
+        messages.error(request, "Acceso denegado.")
+        return redirect('dashboard')
+
+    residencial = request.user.residencial
+    empleado = get_object_or_404(Empleado, pk=empleado_id, residencial=residencial)
+
+    if request.method == 'POST':
+        form = EmpleadoForm(request.POST, instance=empleado)
+        if form.is_valid():
+            emp = form.save()
+            Bitacora.objects.create(
+                residencial=residencial,
+                usuario=request.user,
+                modulo='RRHH',
+                accion=f"Editó datos del empleado {emp.nombre_completo} ({emp.get_tipo_contrato_display()}).",
+                nivel='WARNING'
+            )
+            messages.success(request, f"Datos de {emp.nombre_completo} actualizados.")
+            return redirect('directorio_personal')
+    else:
+        form = EmpleadoForm(instance=empleado)
+
+    return render(request, 'core/rrhh/editar_empleado.html', {
+        'form': form,
+        'empleado': empleado,
+    })
+
+
+@login_required
+def dar_baja_empleado(request, empleado_id):
+    if not _es_admin_residencial_rrhh(request.user):
+        messages.error(request, "Acceso denegado.")
+        return redirect('dashboard')
+
+    residencial = request.user.residencial
+    empleado = get_object_or_404(Empleado, pk=empleado_id, residencial=residencial)
+
+    if request.method == 'POST':
+        motivo_salida = (request.POST.get('motivo_salida') or '').strip()
+        fecha_salida_raw = (request.POST.get('fecha_salida') or '').strip()
+        if not motivo_salida:
+            messages.error(request, "Debes indicar el motivo de salida para dar de baja al empleado.")
+            return redirect('directorio_personal')
+
+        try:
+            fecha_salida = datetime.strptime(fecha_salida_raw, '%Y-%m-%d').date() if fecha_salida_raw else timezone.now().date()
+        except ValueError:
+            messages.error(request, "Fecha de salida inválida.")
+            return redirect('directorio_personal')
+
+        empleado.activo = False
+        empleado.fecha_salida = fecha_salida
+        empleado.motivo_salida = motivo_salida
+        empleado.save(update_fields=['activo', 'fecha_salida', 'motivo_salida'])
+
+        Bitacora.objects.create(
+            residencial=residencial,
+            usuario=request.user,
+            modulo='RRHH',
+            accion=f"Dio de baja a {empleado.nombre_completo} (Salida: {fecha_salida}). Motivo: {motivo_salida}",
+            nivel='WARNING'
+        )
+        messages.warning(request, f"Empleado {empleado.nombre_completo} dado de baja (su historial se conserva).")
+
+    return redirect('directorio_personal')
+
+
+@login_required
+def reactivar_empleado(request, empleado_id):
+    if not _es_admin_residencial_rrhh(request.user):
+        messages.error(request, "Acceso denegado.")
+        return redirect('dashboard')
+
+    residencial = request.user.residencial
+    empleado = get_object_or_404(Empleado, pk=empleado_id, residencial=residencial)
+
+    if request.method == 'POST':
+        empleado.activo = True
+        empleado.fecha_salida = None
+        empleado.motivo_salida = None
+        empleado.save(update_fields=['activo', 'fecha_salida', 'motivo_salida'])
+
+        Bitacora.objects.create(
+            residencial=residencial,
+            usuario=request.user,
+            modulo='RRHH',
+            accion=f"Reactivó al empleado {empleado.nombre_completo}.",
+            nivel='INFO'
+        )
+        messages.success(request, f"Empleado {empleado.nombre_completo} reactivado.")
+
+    return redirect('directorio_personal')
+
+
+@login_required
+def eliminar_empleado(request, empleado_id):
+    if not _es_admin_residencial_rrhh(request.user):
+        messages.error(request, "Acceso denegado.")
+        return redirect('dashboard')
+
+    residencial = request.user.residencial
+    empleado = get_object_or_404(Empleado, pk=empleado_id, residencial=residencial)
+
+    if request.method == 'POST':
+        if empleado.pagos.exists():
+            messages.error(
+                request,
+                f"No puedes eliminar a {empleado.nombre_completo} porque ya tiene pagos registrados. Usa 'Dar de baja' para conservar su historial."
+            )
+            return redirect('directorio_personal')
+
+        nombre = empleado.nombre_completo
+        empleado.delete()
+        Bitacora.objects.create(
+            residencial=residencial,
+            usuario=request.user,
+            modulo='RRHH',
+            accion=f"Eliminó definitivamente al empleado {nombre} (sin pagos registrados).",
+            nivel='DANGER'
+        )
+        messages.success(request, f"Empleado {nombre} eliminado definitivamente.")
+
+    return redirect('directorio_personal')
+
+
+@login_required
+def historial_pagos_empleado(request, empleado_id):
+    if not _es_admin_residencial_rrhh(request.user):
+        messages.error(request, "Acceso denegado.")
+        return redirect('dashboard')
+
+    empleado = get_object_or_404(Empleado, pk=empleado_id, residencial=request.user.residencial)
+    pagos = empleado.pagos.all().order_by('-fecha_pago', '-id')
+
+    return render(request, 'core/rrhh/historial_pagos.html', {
+        'empleado': empleado,
+        'pagos': pagos,
     })
 
 

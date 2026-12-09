@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <title>Historial de Pagos - {{ empleado.nombre_completo }}</title>
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+    <style>
+        body { background-color: #f8f9fa; font-family: 'Inter', sans-serif; }
+        .card { border-radius: 15px; }
+    </style>
+</head>
+<body class="bg-light">
+<nav class="navbar navbar-expand-lg navbar-dark bg-primary mb-4 shadow-sm">
+    <div class="container">
+        <a class="navbar-brand fw-bold" href="{% url 'directorio_personal' %}">← Volver al Directorio</a>
+    </div>
+</nav>
+
+<div class="container py-4">
+    <div class="card shadow-sm border-0">
+        <div class="card-header bg-white py-3 d-flex justify-content-between align-items-center">
+            <div>
+                <h5 class="mb-0 fw-bold">🧾 Historial Completo de Pagos — {{ empleado.nombre_completo }}</h5>
+                <small class="text-muted">{{ empleado.get_cargo_display }} · {{ empleado.get_tipo_contrato_display }}</small>
+            </div>
+            <span class="badge bg-primary">{{ pagos.count }} pago(s)</span>
+        </div>
+        <div class="card-body p-0">
+            <div class="table-responsive">
+                <table class="table table-hover align-middle mb-0">
+                    <thead class="table-light small text-uppercase text-muted">
+                        <tr>
+                            <th class="ps-4">Volante #</th>
+                            <th>Fecha</th>
+                            <th>Período</th>
+                            <th>Tipo de Pago</th>
+                            <th>Base</th>
+                            <th>Extra</th>
+                            <th>Total</th>
+                            <th class="text-end pe-4">Volante</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% for pago in pagos %}
+                        <tr>
+                            <td class="ps-4 fw-bold">#{{ pago.id|stringformat:"05d" }}</td>
+                            <td>{{ pago.fecha_pago|date:"d/m/Y H:i" }}</td>
+                            <td>{{ pago.periodo }}</td>
+                            <td>{{ pago.get_tipo_pago_display }}</td>
+                            <td>${{ pago.salario_base_pagado|floatformat:2 }}</td>
+                            <td>${{ pago.monto_extra|floatformat:2 }}</td>
+                            <td class="fw-bold text-success">${{ pago.monto_total|floatformat:2 }}</td>
+                            <td class="text-end pe-4">
+                                <a href="{% url 'comprobante_nomina' pago.id %}" target="_blank" class="btn btn-sm btn-outline-primary">
+                                    Ver / Reimprimir
+                                </a>
+                            </td>
+                        </tr>
+                        {% empty %}
+                        <tr>
+                            <td colspan="8" class="text-center py-4 text-muted">Este empleado no tiene pagos registrados.</td>
+                        </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+</div>
+</body>
+</html>

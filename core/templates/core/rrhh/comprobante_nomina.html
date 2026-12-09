@@ -38,8 +38,11 @@
 <body>
 
 <div class="text-center mt-3 no-print">
+    <a href="{% url 'directorio_personal' %}" class="btn btn-outline-secondary fw-bold px-4 rounded-pill me-2">
+        ← Volver al Directorio
+    </a>
     <button onclick="window.print()" class="btn btn-primary fw-bold px-4 rounded-pill shadow-sm">
-        <i class="fas fa-print me-2"></i> Imprimir o Guardar en PDF
+        🖨️ Imprimir o Guardar en PDF
     </button>
 </div>
 
@@ -87,7 +90,7 @@
         </thead>
         <tbody>
             <tr>
-                <td>Salario Base Fijo</td>
+                <td>{{ pago.get_tipo_pago_display }}</td>
                 <td class="text-end">${{ pago.salario_base_pagado|floatformat:2 }}</td>
             </tr>
             {% if pago.monto_extra > 0 %}

@@ -443,6 +443,10 @@ class Empleado(models.Model):
         ('ADMINISTRATIVO', 'Administrativo'),
         ('OTRO', 'Otro')
     ]
+    TIPOS_CONTRATO = [
+        ('FIJO', 'Contrato Fijo'),
+        ('TEMPORAL', 'Contrato Temporal'),
+    ]
 
     residencial = models.ForeignKey(Residencial, on_delete=models.CASCADE, related_name='empleados')
     nombre_completo = models.CharField(max_length=150)
@@ -452,6 +456,30 @@ class Empleado(models.Model):
     fecha_contratacion = models.DateField(default=timezone.now)
     activo = models.BooleanField(default=True)
 
+    tipo_contrato = models.CharField(max_length=15, choices=TIPOS_CONTRATO, default='FIJO')
+    fecha_inicio_contrato = models.DateField(null=True, blank=True)
+    fecha_fin_contrato = models.DateField(null=True, blank=True)
+    pago_unico = models.BooleanField(default=False, help_text="Pago único por servicio (para temporales)")
+    fecha_salida = models.DateField(null=True, blank=True)
+    motivo_salida = models.TextField(blank=True, null=True)
+
+    def esta_disponible_para_pago(self, fecha=None):
+        if not self.activo:
+            return False
+        if self.tipo_contrato == 'TEMPORAL' and self.fecha_fin_contrato:
+            hoy = fecha or timezone.now().date()
+            if self.fecha_fin_contrato < hoy:
+                return False
+        return True
+
+    @property
+    def temporal_vencido(self):
+        return (
+            self.tipo_contrato == 'TEMPORAL'
+            and self.fecha_fin_contrato is not None
+            and self.fecha_fin_contrato < timezone.now().date()
+        )
+
     def __str__(self):
         return f"{self.nombre_completo} - {self.get_cargo_display()}"
 
@@ -460,6 +488,7 @@ class PagoNomina(models.Model):
         ('MENSUAL', 'Mensual (100% Salario)'),
         ('QUINCENAL', 'Quincena (50% Salario)'),
         ('DOBLE_SUELDO', 'Doble Sueldo / Regalía (100% Salario)'),
+        ('SERVICIO_UNICO', 'Pago Único por Servicio (100%)'),
     ]
 
     empleado = models.ForeignKey(Empleado, on_delete=models.CASCADE, related_name='pagos')
@@ -474,6 +503,9 @@ class PagoNomina(models.Model):
     
     # Vinculación directa con la contabilidad
     gasto_asociado = models.OneToOneField('Gasto', on_delete=models.SET_NULL, null=True, blank=True, related_name='pago_nomina_origen')
+
+    class Meta:
+        ordering = ['-fecha_pago', '-id']
 
     def __str__(self):
         return f"Pago {self.periodo} a {self.empleado.nombre_completo} (${self.monto_total})"

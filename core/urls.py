@@ -124,6 +124,11 @@ urlpatterns = [
     path('rrhh/directorio/', views.directorio_personal, name='directorio_personal'),
     path('rrhh/pagar/<int:empleado_id>/', views.procesar_pago_empleado, name='procesar_pago_empleado'),
     path('rrhh/comprobante/<int:pago_id>/', views.comprobante_nomina, name='comprobante_nomina'),
+    path('rrhh/editar/<int:empleado_id>/', views.editar_empleado, name='editar_empleado'),
+    path('rrhh/baja/<int:empleado_id>/', views.dar_baja_empleado, name='dar_baja_empleado'),
+    path('rrhh/reactivar/<int:empleado_id>/', views.reactivar_empleado, name='reactivar_empleado'),
+    path('rrhh/eliminar/<int:empleado_id>/', views.eliminar_empleado, name='eliminar_empleado'),
+    path('rrhh/historial/<int:empleado_id>/', views.historial_pagos_empleado, name='historial_pagos_empleado'),
 
     # --- MÓDULO SAAS (SUPERADMIN) ---
     path('saas/dashboard/', views_saas.superadmin_dashboard, name='superadmin_dashboard'),

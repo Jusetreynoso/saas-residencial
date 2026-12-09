@@ -1072,3 +1072,155 @@ class GestionMoraTestCase(TestCase):
         self.assertEqual(fac.monto, self.Decimal('1100.00'))
         self.assertEqual(fac.mora_acumulada, self.Decimal('100.00'))
         self.assertEqual(self.res1_u2.saldo_favor_mantenimiento, self.Decimal('0.00'))
+
+
+class RRHHNominaTestCase(TestCase):
+    def setUp(self):
+        from decimal import Decimal
+        from datetime import timedelta
+        from django.utils import timezone
+
+        self.Decimal = Decimal
+        self.hoy = timezone.now().date()
+        self.timedelta = timedelta
+
+        self.res1 = Residencial.objects.create(nombre="Res RRHH 1", direccion="Dir 1")
+        self.res2 = Residencial.objects.create(nombre="Res RRHH 2", direccion="Dir 2")
+
+        self.admin1 = Usuario.objects.create_user(
+            username="admin_rrhh1", password="password123", rol="ADMIN_RESIDENCIAL", residencial=self.res1
+        )
+        self.admin2 = Usuario.objects.create_user(
+            username="admin_rrhh2", password="password123", rol="ADMIN_RESIDENCIAL", residencial=self.res2
+        )
+        self.superadmin = Usuario.objects.create_user(
+            username="super_rrhh", password="password123", rol="SUPERADMIN", is_superuser=True, residencial=self.res1
+        )
+        self.residente = Usuario.objects.create_user(
+            username="res_rrhh", password="password123", rol="RESIDENTE", residencial=self.res1
+        )
+
+    def test_solo_admin_residencial_y_aislamiento(self):
+        from core.models import Empleado
+        emp = Empleado.objects.create(
+            residencial=self.res1, nombre_completo="Pedro Perez", salario_base=self.Decimal('15000.00')
+        )
+
+        # Ni RESIDENTE ni SUPERADMIN pueden entrar a RRHH
+        for username in ('res_rrhh', 'super_rrhh'):
+            self.client.login(username=username, password='password123')
+            self.assertRedirects(
+                self.client.get('/rrhh/directorio/'),
+                '/dashboard/',
+                fetch_redirect_response=False
+            )
+
+        # ADMIN_RESIDENCIAL de otro residencial recibe 404
+        self.client.login(username='admin_rrhh2', password='password123')
+        self.assertEqual(self.client.get(f'/rrhh/editar/{emp.id}/').status_code, 404)
+        self.assertEqual(self.client.post(f'/rrhh/baja/{emp.id}/', {'motivo_salida': 'X'}).status_code, 404)
+        self.assertEqual(self.client.post(f'/rrhh/eliminar/{emp.id}/').status_code, 404)
+
+    def test_mas_de_tres_volantes_y_reimpresion_sin_limite(self):
+        from core.models import Empleado, PagoNomina, Bitacora
+        emp = Empleado.objects.create(
+            residencial=self.res1, nombre_completo="Ana Gomez", salario_base=self.Decimal('10000.00')
+        )
+
+        self.client.login(username='admin_rrhh1', password='password123')
+        for i in range(1, 6):
+            resp = self.client.post(f'/rrhh/pagar/{emp.id}/', {
+                'tipo_pago': 'MENSUAL',
+                'periodo': f'Periodo {i}',
+                'monto_extra': '0.00',
+            })
+            ultimo_pago = PagoNomina.objects.filter(empleado=emp).order_by('-id').first()
+            self.assertRedirects(resp, f'/rrhh/comprobante/{ultimo_pago.id}/')
+
+        self.assertEqual(PagoNomina.objects.filter(empleado=emp).count(), 5)
+        resp_dir = self.client.get('/rrhh/directorio/')
+        self.assertContains(resp_dir, 'Periodo 5')
+        self.assertContains(resp_dir, 'Ver todos (5)')
+
+        resp_hist = self.client.get(f'/rrhh/historial/{emp.id}/')
+        self.assertEqual(resp_hist.status_code, 200)
+        for i in range(1, 6):
+            self.assertContains(resp_hist, f'Periodo {i}')
+
+        self.assertTrue(Bitacora.objects.filter(residencial=self.res1, modulo='RRHH/NOMINA').count() >= 5)
+
+    def test_temporales_baja_reactivacion_edicion_y_eliminacion(self):
+        from core.models import Empleado, PagoNomina, Bitacora
+        self.client.login(username='admin_rrhh1', password='password123')
+
+        # 1. Crear empleado temporal por servicio único
+        self.client.post('/rrhh/directorio/', {
+            'nombre_completo': 'Carlos Temporal',
+            'cargo': 'MANTENIMIENTO',
+            'tipo_contrato': 'TEMPORAL',
+            'salario_base': '5000.00',
+            'fecha_contratacion': self.hoy.strftime('%Y-%m-%d'),
+            'fecha_inicio_contrato': self.hoy.strftime('%Y-%m-%d'),
+            'pago_unico': 'on',
+            'activo': 'on',
+        })
+        emp_temp = Empleado.objects.get(nombre_completo='Carlos Temporal')
+        self.assertEqual(emp_temp.tipo_contrato, 'TEMPORAL')
+        self.assertTrue(emp_temp.pago_unico)
+
+        # Empleado sin pagos sí puede eliminarse definitivamente
+        self.client.post(f'/rrhh/eliminar/{emp_temp.id}/')
+        self.assertFalse(Empleado.objects.filter(id=emp_temp.id).exists())
+
+        # 2. Temporal vencido no permite nuevos pagos, pero sí editar
+        emp_venc = Empleado.objects.create(
+            residencial=self.res1,
+            nombre_completo='Luis Vencido',
+            salario_base=self.Decimal('8000.00'),
+            tipo_contrato='TEMPORAL',
+            fecha_inicio_contrato=self.hoy - self.timedelta(days=30),
+            fecha_fin_contrato=self.hoy - self.timedelta(days=1),
+            activo=True
+        )
+        self.assertRedirects(self.client.get(f'/rrhh/pagar/{emp_venc.id}/'), '/rrhh/directorio/')
+
+        # 3. Empleado fijo con pago: baja conserva historial, no permite eliminar, reactivar vuelve a habilitar
+        emp_fijo = Empleado.objects.create(
+            residencial=self.res1, nombre_completo='Marta Fija', salario_base=self.Decimal('12000.00')
+        )
+        self.client.post(f'/rrhh/pagar/{emp_fijo.id}/', {'tipo_pago': 'MENSUAL', 'periodo': 'Dic 2026'})
+        self.assertEqual(PagoNomina.objects.filter(empleado=emp_fijo).count(), 1)
+
+        # Intentar eliminar empleado con pagos debe fallar
+        self.client.post(f'/rrhh/eliminar/{emp_fijo.id}/')
+        self.assertTrue(Empleado.objects.filter(id=emp_fijo.id).exists())
+
+        # Dar de baja
+        self.client.post(f'/rrhh/baja/{emp_fijo.id}/', {
+            'fecha_salida': self.hoy.strftime('%Y-%m-%d'),
+            'motivo_salida': 'Renuncia voluntaria'
+        })
+        emp_fijo.refresh_from_db()
+        self.assertFalse(emp_fijo.activo)
+        self.assertEqual(emp_fijo.motivo_salida, 'Renuncia voluntaria')
+        self.assertRedirects(self.client.get(f'/rrhh/pagar/{emp_fijo.id}/'), '/rrhh/directorio/')
+        self.assertEqual(self.client.get(f'/rrhh/historial/{emp_fijo.id}/').status_code, 200)
+
+        # Reactivar y editar
+        self.client.post(f'/rrhh/reactivar/{emp_fijo.id}/')
+        emp_fijo.refresh_from_db()
+        self.assertTrue(emp_fijo.activo)
+        self.assertEqual(self.client.get(f'/rrhh/pagar/{emp_fijo.id}/').status_code, 200)
+
+        self.client.post(f'/rrhh/editar/{emp_fijo.id}/', {
+            'nombre_completo': 'Marta Fija Editada',
+            'cargo': 'ADMINISTRATIVO',
+            'tipo_contrato': 'FIJO',
+            'salario_base': '14000.00',
+            'fecha_contratacion': self.hoy.strftime('%Y-%m-%d'),
+            'activo': 'on',
+        })
+        emp_fijo.refresh_from_db()
+        self.assertEqual(emp_fijo.nombre_completo, 'Marta Fija Editada')
+        self.assertEqual(emp_fijo.salario_base, self.Decimal('14000.00'))
+        self.assertTrue(Bitacora.objects.filter(residencial=self.res1, modulo='RRHH').exists())
